@@ -261,6 +261,8 @@ export async function getContextualRecommendations(params: {
   diet?: string | null;
   allergens?: string[];
   budgetRupees?: number | null;
+  minSpice?: number;
+  maxSpice?: number;
   limit?: number;
   now?: Date;
 }): Promise<ContextualRecommendationsResponse> {
@@ -304,7 +306,14 @@ export async function getContextualRecommendations(params: {
   }> = [];
 
   const menus = await Promise.all(
-    openRests.map((rest) => getMenu(rest.id, { diet, allergens })),
+    openRests.map((rest) =>
+      getMenu(rest.id, {
+        diet,
+        allergens,
+        minSpice: params.minSpice,
+        maxSpice: params.maxSpice,
+      }),
+    ),
   );
 
   for (let i = 0; i < openRests.length; i++) {

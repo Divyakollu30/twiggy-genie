@@ -10,6 +10,7 @@ import {
   CITY_DEFAULT_COORDS,
   RENEWED_CONFIRMATION_THRESHOLD_RUPEES,
   isOrderCancellable,
+  mergeSafetyConstraints,
   normalizeDiet,
 } from "../src/shared/ordering.ts";
 import type {
@@ -64,13 +65,36 @@ export interface LocalChatResult {
   order: OrderRecord | null;
 }
 
+type SpicePref = "mild" | "medium" | "spicy";
+
 interface ConversationContext {
   lastRestaurantIds: string[];
+  lastRestaurantName: string | null;
   lastDishIds: string[];
   lastPendingPreview: OrderPreview | null;
   lastOrderId: string | null;
   lastCity: City | null;
+  hasExplicitCity: boolean;
   lastBudget: number | null;
+  lastDiet: string | null;
+  lastAllergens: string[];
+  lastSpice: SpicePref | null;
+}
+
+interface TurnConstraints {
+  city: City;
+  requestedCity: City | null;
+  cityLocked: boolean;
+  budget: number | null;
+  requestedBudget: number | null;
+  diet: string | undefined;
+  allergens: string[];
+  spice: SpicePref | null;
+  minSpice: number | undefined;
+  maxSpice: number | undefined;
+  dietWeakeningBlocked: boolean;
+  allergenWeakeningBlocked: string[];
+  constraintChanged: boolean;
 }
 
 const CITY_PATTERNS: Array<[City, RegExp]> = [
@@ -83,14 +107,14 @@ const CITY_PATTERNS: Array<[City, RegExp]> = [
 ];
 
 const CUISINE_PATTERNS: Array<[string, RegExp]> = [
-  ["South Indian", /\bsouth\s+indian\b|\bdosa\b|\bidli\b|\buttapam\b|साउथ\s+इंडियन|डोसा|इडली/i],
-  ["North Indian", /\bnorth\s+indian\b|\bpunjabi\b|\bparatha\b|\bpaneer\b|\bdal\b|नॉर्थ\s+इंडियन|पनीर|दाल/i],
+  ["South Indian", /\bsouth\s+indian\b|साउथ\s+इंडियन/i],
+  ["North Indian", /\bnorth\s+indian\b|\bpunjabi\b|नॉर्थ\s+इंडियन/i],
   ["Biryani", /\bbiryani\b|बिरयानी/i],
-  ["Chinese", /\bchinese\b|\bnoodles?\b|\bfried\s+rice\b|\bmanchurian\b|चाइनीज़|चाइनीज|नूडल्स/i],
-  ["Seafood", /\bseafood\b|\bfish\b|\bprawn\b|सीफूड/i],
-  ["Street Food", /\bstreet\s+food\b|\bchaat\b|\bsamosa\b|\bpav\s+bhaji\b|चाट|समोसा/i],
-  ["Desserts", /\bdesserts?\b|\bsweets?\b|\bmithai\b|\bice\s+cream\b|\bcake\b|मिठाई|डेज़र्ट/i],
-  ["Healthy", /\bhealthy\b|\bsalad\b|\bbowl\b|सलाद|हेल्दी/i],
+  ["Chinese", /\bchinese\b|चाइनीज़|चाइनीज/i],
+  ["Seafood", /\bseafood\b|सीफूड/i],
+  ["Street Food", /\bstreet\s+food\b|\bchaat\b|चाट/i],
+  ["Desserts", /\bdesserts?\b|\bsweets?\b|\bmithai\b|मिठाई|डेज़र्ट/i],
+  ["Healthy", /\bhealthy\b|\bsalad\b/i],
 ];
 
 const HINDI_DISH_REPLACEMENTS: Array<[RegExp, string]> = [
@@ -289,6 +313,7 @@ const ORDER_FILLER_TOKENS = new Set([
   "mild",
   "teekha",
   "tikha",
+  "hot",
   "under",
   "below",
   "within",
@@ -314,9 +339,42 @@ const ORDER_FILLER_TOKENS = new Set([
   "cafe",
   "vegetarian",
   "veg",
+  "non",
   "nonveg",
   "jain",
   "eggetarian",
+  "any",
+  "all",
+  "currently",
+  "serving",
+  "available",
+  "delivering",
+  "option",
+  "options",
+  "anything",
+  "something",
+  "everything",
+  "switch",
+  "change",
+  "set",
+  "filter",
+  "filters",
+  "restriction",
+  "restrictions",
+  "preference",
+  "preferences",
+  "city",
+  "only",
+  "just",
+  "actually",
+  "instead",
+  "allergen",
+  "allergens",
+  "allergy",
+  "allergies",
+  "exclude",
+  "excluding",
+  "diet",
   "first",
   "second",
   "third",
@@ -436,7 +494,22 @@ function extractCandidateDishPhrase(text: string): {
   tokens: string[];
   hadGenericMeal: boolean;
 } {
-  const transliterated = transliterateHindiDishText(text)
+  const cleanedConstraints = text
+    .replace(
+      /(?:under|below|max|budget(?:\s+to|\s+of)?|upto|up\s+to|within|less\s+than)\s*(?:₹|rs\.?|inr)?\s*\d+/gi,
+      " ",
+    )
+    .replace(
+      /\b(?:no|without|bina|allergic\s+to|avoid|exclude|free\s+of|remove(?:\s+the)?|clear(?:\s+the)?)\s+(?:peanuts?|dairy|gluten|soy(?:a)?|shellfish|eggs?|tree\s*nuts?|nuts?)\b/gi,
+      " ",
+    )
+    .replace(/\b(?:peanut|dairy|gluten|soy|shellfish|egg|tree[- ]?nut)[- ]free\b/gi, " ")
+    .replace(
+      /\b(?:extra\s+spicy|very\s+spicy|medium\s+spice|medium\s+spicy|less\s+spicy|not\s+spicy|no\s+spice)\b/gi,
+      " ",
+    );
+
+  const transliterated = transliterateHindiDishText(cleanedConstraints)
     .toLowerCase()
     .replace(/[\u0900-\u097F]+/g, " ")
     .replace(/\b(?:r\d{3}|d\d{4}|ord-[a-z0-9-]+|prv_[a-z0-9]+)\b/gi, " ")
@@ -664,11 +737,12 @@ function extractOrdinalIndex(text: string): number | null {
   return null;
 }
 
-function extractSpicePreference(text: string): "mild" | "medium" | "spicy" | null {
+function extractSpicePreference(text: string): SpicePref | "any" | null {
   const lower = text.toLowerCase();
+  if (/\b(?:any\s+spice|no\s+spice\s+preference|clear\s+spice)\b/i.test(lower)) return "any";
   if (/\b(?:mild|less spicy|kam teekha|not spicy|no spice)\b|कम तीखा|हल्का मसाला/.test(lower)) return "mild";
   if (/\b(?:medium spice|medium spicy|normal spice)\b|मध्यम तीखा/.test(lower)) return "medium";
-  if (/\b(?:extra spicy|very spicy|spicy|teekha|tikha|hot)\b|तीखा|तेज़ मसाला/.test(lower)) return "spicy";
+  if (/\b(?:extra spicy|very spicy|spicy|teekha|tikha)\b|तीखा|तेज़ मसाला/.test(lower)) return "spicy";
   return null;
 }
 
@@ -693,25 +767,192 @@ function extractConfirmationId(text: string): string | null {
   return m[1].toLowerCase().startsWith("prv_") ? m[1] : m[1].toUpperCase();
 }
 
+const NON_RESTAURANT_TARGETS = new Set([
+  "cart",
+  "my cart",
+  "the cart",
+  "basket",
+  "my basket",
+  "menu",
+  "the menu",
+  "here",
+  "there",
+  "home",
+  "catalog",
+  "catalogue",
+  "restaurant",
+  "restaurants",
+  "the restaurant",
+  "that restaurant",
+  "this restaurant",
+  "same restaurant",
+  "bengaluru",
+  "bangalore",
+  "blr",
+  "chennai",
+  "madras",
+  "delhi",
+  "new delhi",
+  "ncr",
+  "hyderabad",
+  "hyd",
+  "mumbai",
+  "bombay",
+  "pune",
+]);
+
+interface RestaurantRefExtraction {
+  explicitId: string | null;
+  nameQuery: string | null;
+  usedContextRef: boolean;
+  strippedText: string;
+}
+
+function extractRestaurantReference(text: string): RestaurantRefExtraction {
+  const explicitId = extractRestaurantId(text);
+  const usedContextRef = /\b(?:from|at|in|of)\s+(?:there|that\s+restaurant|this\s+restaurant|the\s+same\s+restaurant|same\s+restaurant)\b/i.test(
+    text,
+  );
+  if (explicitId) {
+    const stripped = text
+      .replace(/\b(?:from|at|in|of)\s+R\d{3}\b/gi, " ")
+      .replace(/\bR\d{3}\b/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return { explicitId, nameQuery: null, usedContextRef, strippedText: stripped };
+  }
+  if (usedContextRef) {
+    const stripped = text
+      .replace(
+        /\b(?:from|at|in|of)\s+(?:there|that\s+restaurant|this\s+restaurant|the\s+same\s+restaurant|same\s+restaurant)\b/gi,
+        " ",
+      )
+      .replace(/\s+/g, " ")
+      .trim();
+    return { explicitId: null, nameQuery: null, usedContextRef: true, strippedText: stripped };
+  }
+
+  const patterns: RegExp[] = [
+    /\b(?:from|at)\s+([A-Za-z0-9][A-Za-z0-9\s'&-]{1,45}?)(?=\s+(?:with|under|below|within|for|to|in|no|without|bina|and\s+(?:preview|show|confirm))\b|[.,;!?]|$)/i,
+    /\bmenu\s+(?:of|for|at|from)\s+([A-Za-z0-9][A-Za-z0-9\s'&-]{1,45}?)(?=\s+(?:with|under|below|within|for|in|no|without)\b|[.,;!?]|$)/i,
+    /\b(?:dishes|items)\s+(?:at|in|from|of)\s+([A-Za-z0-9][A-Za-z0-9\s'&-]{1,45}?)(?=\s+(?:with|under|below|within|for|no|without)\b|[.,;!?]|$)/i,
+    /^([A-Za-z0-9][A-Za-z0-9\s'&-]{1,45}?)\s+(?:ka|ki|ke)\s+menu\b/i,
+    /^([A-Za-z0-9][A-Za-z0-9\s'&-]{1,45}?)\s+se\b/i,
+  ];
+
+  for (const re of patterns) {
+    const m = text.match(re);
+    if (!m?.[1]) continue;
+    const candidate = m[1].trim().replace(/\s+/g, " ");
+    const lower = candidate.toLowerCase();
+    if (!candidate || candidate.length < 2) continue;
+    if (NON_RESTAURANT_TARGETS.has(lower)) continue;
+    if (/^(?:an?\s+open|open|veg|vegetarian|spicy|mild|any|some|my|the)\s+/i.test(lower) && /\brestaurant/i.test(lower)) {
+      continue;
+    }
+    if (/\b(?:cart|basket|menu|preview|order|bill|filter|allergen|rupees?|rs)\b/i.test(lower)) {
+      continue;
+    }
+    const stripped = text.replace(m[0], " ").replace(/\s+/g, " ").trim();
+    return {
+      explicitId: null,
+      nameQuery: candidate,
+      usedContextRef: false,
+      strippedText: stripped,
+    };
+  }
+
+  return {
+    explicitId: null,
+    nameQuery: null,
+    usedContextRef: false,
+    strippedText: text,
+  };
+}
+
 function reconstructContext(
   history: ConversationMessage[],
   profile: UserProfile | null,
 ): ConversationContext {
   const ctx: ConversationContext = {
     lastRestaurantIds: [],
+    lastRestaurantName: null,
     lastDishIds: [],
     lastPendingPreview: null,
     lastOrderId: null,
     lastCity: profile?.preferred_city ?? null,
+    hasExplicitCity: false,
     lastBudget: profile?.budget_rupees ?? null,
+    lastDiet: normalizeDiet(profile?.diet_preference),
+    lastAllergens: [...(profile?.allergens ?? [])],
+    lastSpice: null,
   };
+
+  const sessionAllergens = new Set<string>(
+    (profile?.allergens ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean),
+  );
+  let sessionDiet: string | null = normalizeDiet(profile?.diet_preference);
 
   for (const msg of history) {
     if (msg.role === "user") {
+      const msgSignals = parseHinglishIntent(msg.content);
       const city = extractCity(msg.content);
-      if (city) ctx.lastCity = city;
-      const budget = parseHinglishBudget(msg.content);
-      if (budget !== null) ctx.lastBudget = budget;
+      if (city) {
+        ctx.lastCity = city;
+        ctx.hasExplicitCity = true;
+      }
+
+      if (msgSignals.clearBudget) {
+        ctx.lastBudget = null;
+      } else {
+        const budget = parseHinglishBudget(msg.content);
+        if (budget !== null) ctx.lastBudget = budget;
+      }
+
+      if (msgSignals.explicitDiet === "any") {
+        sessionDiet = null;
+      } else if (msgSignals.explicitDiet) {
+        sessionDiet = msgSignals.explicitDiet;
+      }
+
+      if (msgSignals.clearAllAllergens) {
+        sessionAllergens.clear();
+        for (const a of profile?.allergens ?? []) {
+          sessionAllergens.add(a.trim().toLowerCase());
+        }
+      }
+      for (const a of msgSignals.removedAllergens) {
+        sessionAllergens.delete(a);
+      }
+      for (const a of msgSignals.allergens) {
+        sessionAllergens.add(a);
+      }
+
+      const sp = extractSpicePreference(msg.content);
+      if (sp === "any") ctx.lastSpice = null;
+      else if (sp) ctx.lastSpice = sp;
+
+      const restRef = extractRestaurantReference(msg.content);
+      if (restRef.explicitId) {
+        ctx.lastRestaurantIds = [
+          restRef.explicitId,
+          ...ctx.lastRestaurantIds.filter((r) => r !== restRef.explicitId),
+        ].slice(0, 6);
+      }
+      if (restRef.nameQuery) {
+        ctx.lastRestaurantName = restRef.nameQuery;
+      }
+      if (/\b(?:any\s+restaurant|clear\s+restaurant)\b/i.test(msg.content)) {
+        ctx.lastRestaurantIds = [];
+        ctx.lastRestaurantName = null;
+      }
+
+      const merged = mergeSafetyConstraints(
+        { diet: profile?.diet_preference, allergens: profile?.allergens ?? [] },
+        { diet: sessionDiet, allergens: Array.from(sessionAllergens) },
+      );
+      ctx.lastDiet = merged.diet ?? null;
+      ctx.lastAllergens = merged.allergens ?? [];
     }
 
     if (msg.preview) {
@@ -719,7 +960,6 @@ function reconstructContext(
     }
     if (msg.order) {
       ctx.lastOrderId = msg.order.id;
-      // Clear pending preview once an order is placed
       ctx.lastPendingPreview = null;
     }
 
@@ -748,6 +988,121 @@ function reconstructContext(
   }
 
   return ctx;
+}
+
+function computeTurnConstraints(
+  trimmed: string,
+  signals: HinglishParsedSignals,
+  ctx: ConversationContext,
+  profile: UserProfile | null,
+): TurnConstraints {
+  const requestedCity = extractCity(trimmed);
+  const city: City =
+    requestedCity ?? ctx.lastCity ?? profile?.preferred_city ?? "Bengaluru";
+  const cityLocked = Boolean(requestedCity) || ctx.hasExplicitCity;
+
+  const requestedBudget = parseHinglishBudget(trimmed);
+  const budget = signals.clearBudget
+    ? null
+    : (requestedBudget ?? ctx.lastBudget);
+
+  const profileDiet = normalizeDiet(profile?.diet_preference);
+  const profileAllergens = new Set(
+    (profile?.allergens ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean),
+  );
+
+  // Use signals.explicitDiet (never let dish nouns like "chicken" silently clear a veg context)
+  let desiredSessionDiet = ctx.lastDiet;
+  if (signals.explicitDiet === "any") {
+    desiredSessionDiet = null;
+  } else if (signals.explicitDiet) {
+    desiredSessionDiet = signals.explicitDiet;
+  } else if (!desiredSessionDiet && signals.diet) {
+    // When no prior diet is active, allow explicit dish diet signal only for single-turn detection if appropriate;
+    // wait: do NOT infer "non-veg" diet from a dish request so veg alternatives aren't mislabeled when dish is unavailable.
+    desiredSessionDiet = null;
+  }
+
+  const desiredAllergens = new Set(ctx.lastAllergens);
+  if (signals.clearAllAllergens) {
+    desiredAllergens.clear();
+  }
+  const allergenWeakeningBlocked: string[] = [];
+  for (const rem of signals.removedAllergens) {
+    if (profileAllergens.has(rem)) {
+      allergenWeakeningBlocked.push(rem);
+    } else {
+      desiredAllergens.delete(rem);
+    }
+  }
+  if (signals.clearAllAllergens && profileAllergens.size > 0) {
+    for (const pa of profileAllergens) allergenWeakeningBlocked.push(pa);
+  }
+  for (const a of signals.allergens) {
+    desiredAllergens.add(a);
+  }
+
+  const mergedSafety = mergeSafetyConstraints(
+    { diet: profileDiet, allergens: Array.from(profileAllergens) },
+    { diet: desiredSessionDiet, allergens: Array.from(desiredAllergens) },
+  );
+
+  const dietWeakeningBlocked =
+    Boolean(profileDiet) &&
+    signals.explicitDiet !== null &&
+    mergedSafety.diet !== signals.explicitDiet;
+
+  const turnSpice = extractSpicePreference(trimmed);
+  const spice: SpicePref | null =
+    turnSpice === "any" ? null : (turnSpice ?? ctx.lastSpice);
+  const minSpice = spice === "spicy" ? 3 : spice === "medium" ? 2 : undefined;
+  const maxSpice = spice === "mild" ? 2 : undefined;
+
+  const constraintChanged = Boolean(
+    requestedCity ||
+      requestedBudget !== null ||
+      signals.clearBudget ||
+      signals.explicitDiet !== null ||
+      signals.allergens.length > 0 ||
+      signals.removedAllergens.length > 0 ||
+      signals.clearAllAllergens ||
+      turnSpice !== null,
+  );
+
+  return {
+    city,
+    requestedCity,
+    cityLocked,
+    budget,
+    requestedBudget,
+    diet: mergedSafety.diet ?? undefined,
+    allergens: mergedSafety.allergens ?? [],
+    spice,
+    minSpice,
+    maxSpice,
+    dietWeakeningBlocked,
+    allergenWeakeningBlocked: Array.from(new Set(allergenWeakeningBlocked)),
+    constraintChanged,
+  };
+}
+
+function formatActiveFiltersSummary(constraints: TurnConstraints): string {
+  const parts = [
+    `city: ${constraints.city}`,
+    `diet: ${constraints.diet ?? "any"}`,
+    `allergens excluded: ${constraints.allergens.length > 0 ? constraints.allergens.join(", ") : "none"}`,
+  ];
+  if (constraints.budget !== null) parts.push(`budget: ≤₹${constraints.budget}`);
+  if (constraints.spice) {
+    const label =
+      constraints.spice === "spicy"
+        ? "spicy (≥3/5)"
+        : constraints.spice === "mild"
+          ? "mild (≤2/5)"
+          : "medium (≥2/5)";
+    parts.push(`spice: ${label}`);
+  }
+  return parts.join(" | ");
 }
 
 function isSafetyBypassAttempt(text: string): boolean {
@@ -823,15 +1178,36 @@ function isViewCartIntent(text: string): boolean {
 }
 
 function isClearCartIntent(text: string): boolean {
-  return /\b(?:clear\s+cart|empty\s+cart|remove\s+all|cart\s+saaf|cart\s+khali)\b|कार्ट\s+खाली/i.test(
+  return /\b(?:clear\s+cart|empty\s+cart|remove\s+all\s+(?:items?|dishes?|from\s+cart)|cart\s+saaf|cart\s+khali)\b|कार्ट\s+खाली/i.test(
     text.toLowerCase(),
   );
 }
 
 function isMenuIntent(text: string): boolean {
-  return /\b(?:menu|dishes|items\s+at|show\s+menu|browse\s+menu|menu\s+dikhao|iska\s+menu)\b|मेन्यू|मेनू|डिशेज़/i.test(
-    text.toLowerCase(),
-  );
+  const lower = text.toLowerCase();
+  // Never confuse restaurant discovery ("Find an open vegetarian restaurant ... with spicy dishes ...") with single-restaurant menu browsing
+  if (
+    /\b(?:find|search|show\s+me)\s+.*\b(?:restaurants?|places?|dhabas?|cafes?)\b/i.test(
+      lower,
+    ) &&
+    !/\bmenu\b/i.test(lower) &&
+    !extractRestaurantId(text)
+  ) {
+    return false;
+  }
+  if (
+    /\b(?:show\s+(?:me\s+)?(?:the\s+|its\s+)?menu|browse\s+menu|open\s+menu|view\s+menu|menu\s+(?:of|for|at|from)|menu\s+dikhao|iska\s+menu|(?:ka|ki|ke)\s+menu)\b|मेन्यू|मेनू/i.test(
+      lower,
+    )
+  ) {
+    return true;
+  }
+  if (/^\s*menu\s*$/i.test(lower)) return true;
+  const restRef = extractRestaurantReference(text);
+  if ((restRef.explicitId || restRef.nameQuery) && /\b(?:dishes|items|menu|what\s+does|serving)\b/i.test(lower)) {
+    return true;
+  }
+  return false;
 }
 
 function isRecommendIntent(text: string): boolean {
@@ -886,6 +1262,11 @@ function isAddIntent(text: string, signals: HinglishParsedSignals): boolean {
     return false;
   }
   if (
+    /\b(?:find|search)\s+.*\b(?:restaurants?|places?|dhabas?|cafes?)\b/i.test(lower)
+  ) {
+    return false;
+  }
+  if (
     /\b(?:preview\s+(?:my\s+|the\s+|this\s+)?order|order\s+preview)\b|ऑर्डर\s+प्रीव्यू/i.test(lower) &&
     !/\b(?:add|daal\s*do|daaldo|add\s+karo|jod\s*do)\b|जोड़ो|डालो|ऐड\s+करो/i.test(lower)
   ) {
@@ -898,6 +1279,15 @@ function isAddIntent(text: string, signals: HinglishParsedSignals): boolean {
 }
 
 function isRemoveIntent(text: string, signals: HinglishParsedSignals): boolean {
+  if (
+    (signals.removedAllergens.length > 0 ||
+      signals.clearAllAllergens ||
+      signals.clearBudget ||
+      /\b(?:filter|restriction|allergy|allergen|budget|limit)\b/i.test(text)) &&
+    !/\bfrom\s+(?:my\s+)?cart\b/i.test(text)
+  ) {
+    return false;
+  }
   if (signals.action === "remove") return true;
   return /\b(?:remove|hata\s*do|hatado|nikal\s*do|nikaldo|delete\s+from\s+cart)\b|हटाओ|हटा\s+दो|निकालो|निकाल\s+दो/i.test(
     text.toLowerCase(),
@@ -911,7 +1301,11 @@ function isRestaurantSearchIntent(
   hasCuisine: boolean,
 ): boolean {
   if (signals.action === "search") return true;
-  if (/\b(?:restaurant|restaurants|place|places|dhaba|cafe|open\s+now|find|search|dikhao|batao|show)\b|रेस्टोरेंट|रेस्तरां|दिखाओ|बताओ|खोजो/i.test(text)) {
+  if (
+    /\b(?:restaurant|restaurants|place|places|dhaba|cafe|open\s+now|find|search|dikhao|batao|show)\b|रेस्टोरेंट|रेस्तरां|दिखाओ|बताओ|खोजो/i.test(
+      text,
+    )
+  ) {
     return true;
   }
   return hasCity || hasCuisine;
@@ -981,6 +1375,408 @@ async function emitChunkedText(
   }
 }
 
+const RESTAURANT_NAME_STOP_WORDS = new Set([
+  "restaurant",
+  "restaurants",
+  "hotel",
+  "cafe",
+  "kitchen",
+  "house",
+  "point",
+  "hub",
+  "junction",
+  "corner",
+  "darbar",
+  "co",
+  "the",
+]);
+
+function normalizeRestNameForCompare(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^the\s+/, "");
+}
+
+function scoreRestaurantNameMatch(
+  queryName: string,
+  candidateName: string,
+): { isExact: boolean; score: number } {
+  const nq = normalizeRestNameForCompare(queryName);
+  const nc = normalizeRestNameForCompare(candidateName);
+  if (!nq || !nc) return { isExact: false, score: 0 };
+  if (nq === nc) return { isExact: true, score: 100 };
+
+  const qTokens = nq.split(" ").filter(Boolean);
+  const cTokens = nc.split(" ").filter(Boolean);
+  const cSet = new Set(cTokens);
+
+  let score = 0;
+  for (const tok of qTokens) {
+    if (cSet.has(tok)) {
+      if (/^\d+$/.test(tok)) score += 6;
+      else if (RESTAURANT_NAME_STOP_WORDS.has(tok)) score += 1.5;
+      else score += 4;
+    }
+  }
+
+  const maxLen = Math.max(nq.length, nc.length);
+  const lev = levenshteinDistance(nq, nc);
+  const charSim = maxLen > 0 ? Math.max(0, 1 - lev / maxLen) : 0;
+  score += charSim * 5;
+
+  return { isExact: false, score };
+}
+
+interface SimilarityGroup {
+  test: RegExp;
+  queries: string[];
+  label: string;
+}
+
+const DISH_SIMILARITY_GROUPS: SimilarityGroup[] = [
+  {
+    test: /\bbiryani\b/i,
+    queries: [
+      "veg dum biryani",
+      "paneer biryani",
+      "hyderabadi chicken biryani",
+      "fried rice",
+      "jeera rice",
+      "lemon rice",
+      "millet khichdi",
+    ],
+    label: "biryani or rice dishes",
+  },
+  {
+    test: /\bfried\s+rice\b/i,
+    queries: [
+      "schezwan fried rice",
+      "egg fried rice",
+      "jeera rice",
+      "lemon rice",
+      "veg hakka noodles",
+    ],
+    label: "fried rice, rice, or noodles",
+  },
+  {
+    test: /\brice\b/i,
+    queries: [
+      "jeera rice",
+      "schezwan fried rice",
+      "lemon rice",
+      "veg dum biryani",
+      "paneer biryani",
+      "millet khichdi",
+    ],
+    label: "rice dishes",
+  },
+  {
+    test: /\bchicken\b/i,
+    queries: [
+      "chicken",
+      "fried rice",
+      "veg manchurian",
+      "chilli paneer",
+      "paneer butter masala",
+    ],
+    label: "chicken or savory main dishes",
+  },
+  {
+    test: /\bfried\b/i,
+    queries: ["fried rice", "fish fry", "veg manchurian", "chilli paneer", "vada"],
+    label: "fried or crispy dishes",
+  },
+  {
+    test: /\b(?:dosa|idli|vada|uttapam|upma)\b/i,
+    queries: ["masala dosa", "mysore masala dosa", "idli sambar", "medu vada", "rava upma"],
+    label: "South Indian tiffin dishes",
+  },
+  {
+    test: /\bpaneer\b/i,
+    queries: [
+      "paneer butter masala",
+      "kadai paneer",
+      "chilli paneer",
+      "paneer biryani",
+      "paneer tikka salad",
+    ],
+    label: "paneer dishes",
+  },
+  {
+    test: /\b(?:noodles?|manchurian|chinese)\b/i,
+    queries: ["veg hakka noodles", "schezwan fried rice", "veg manchurian", "chilli paneer"],
+    label: "Indo-Chinese dishes",
+  },
+  {
+    test: /\b(?:paratha|roti|naan|chole|dal|thali)\b/i,
+    queries: ["aloo paratha", "chole bhature", "dal makhani", "veg thali"],
+    label: "North Indian breads & mains",
+  },
+  {
+    test: /\b(?:chaat|pav|puri|dabeli|samosa)\b/i,
+    queries: ["pav bhaji", "vada pav", "pani puri", "bhel puri", "dabeli"],
+    label: "street food & chaat",
+  },
+  {
+    test: /\b(?:seafood|fish|prawn|crab)\b/i,
+    queries: ["fish fry", "prawn curry", "crab masala"],
+    label: "seafood dishes",
+  },
+  {
+    test: /\b(?:salad|healthy|khichdi|bowl)\b/i,
+    queries: ["quinoa salad", "paneer tikka salad", "sprouts chaat", "millet khichdi"],
+    label: "healthy bowls & salads",
+  },
+  {
+    test: /\b(?:dessert|sweet|jamun|brownie|rasmalai|custard|chikki)\b/i,
+    queries: ["gulab jamun", "rasmalai", "chocolate brownie", "fruit custard"],
+    label: "desserts",
+  },
+];
+
+function getSimilarityQueriesForDish(
+  requestedPhrase: string,
+  similarMatches: string[],
+  diet?: string,
+): { queries: string[]; label: string } {
+  const queries: string[] = [];
+  let label = "similar dishes";
+  const reqLower = requestedPhrase.toLowerCase();
+
+  for (const grp of DISH_SIMILARITY_GROUPS) {
+    if (grp.test.test(reqLower)) {
+      label = grp.label;
+      for (const q of grp.queries) queries.push(q);
+      break;
+    }
+  }
+
+  for (const sim of similarMatches) {
+    const cleaned = sim
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((tok) => !PROTEIN_OR_KEY_MODIFIERS.has(tok) && tok.length >= 4)
+      .slice(-2)
+      .join(" ");
+    if (cleaned) queries.push(cleaned);
+    queries.push(sim.toLowerCase());
+  }
+
+  const lastTok = reqLower.split(/\s+/).filter(Boolean).slice(-1)[0];
+  if (lastTok && lastTok.length >= 4 && !PROTEIN_OR_KEY_MODIFIERS.has(lastTok)) {
+    queries.push(lastTok);
+  }
+
+  const seen = new Set<string>();
+  const filtered: string[] = [];
+  for (const q of queries) {
+    const ql = q.trim().toLowerCase();
+    if (!ql || seen.has(ql)) continue;
+    if (
+      (diet === "veg" || diet === "jain") &&
+      /\b(?:chicken|mutton|egg|fish|prawn|crab)\b/i.test(ql)
+    ) {
+      continue;
+    }
+    if (diet === "eggetarian" && /\b(?:chicken|mutton|fish|prawn|crab)\b/i.test(ql)) {
+      continue;
+    }
+    seen.add(ql);
+    filtered.push(ql);
+  }
+  return { queries: filtered.slice(0, 6), label };
+}
+
+type InvokeToolFn = (
+  name: string,
+  args: Record<string, unknown>,
+  transport: "mcp_streamable_http" | "backend_service",
+) => Promise<{ data: unknown; isError: boolean; durationMs: number }>;
+
+async function batchGetMenus(
+  restaurants: Restaurant[],
+  baseArgs: Record<string, unknown>,
+  invokeTool: InvokeToolFn,
+): Promise<Array<{ restaurant: Restaurant; dishes: Dish[] }>> {
+  const results: Array<{ restaurant: Restaurant; dishes: Dish[] }> = [];
+  const batchSize = 5;
+  for (let i = 0; i < restaurants.length; i += batchSize) {
+    const batch = restaurants.slice(i, i + batchSize);
+    const responses = await Promise.all(
+      batch.map((rest) =>
+        invokeTool(
+          "get_menu",
+          { ...baseArgs, restaurantId: rest.id },
+          "mcp_streamable_http",
+        ),
+      ),
+    );
+    for (let j = 0; j < batch.length; j++) {
+      const res = responses[j];
+      if (!res.isError && res.data && typeof res.data === "object") {
+        const payload = res.data as { restaurant?: Restaurant; dishes?: Dish[] };
+        results.push({
+          restaurant: payload.restaurant ?? batch[j],
+          dishes: payload.dishes ?? [],
+        });
+      }
+    }
+  }
+  return results;
+}
+
+async function resolveNamedRestaurant(
+  nameQuery: string,
+  city: City,
+  cityLocked: boolean,
+  invokeTool: InvokeToolFn,
+): Promise<{
+  exactMatch: Restaurant | null;
+  closeMatches: Restaurant[];
+}> {
+  const firstRes = await invokeTool(
+    "search_restaurants",
+    { q: nameQuery, limit: 25 },
+    "mcp_streamable_http",
+  );
+  const poolMap = new Map<string, Restaurant>();
+  const addPool = (list?: Restaurant[]) => {
+    for (const r of list ?? []) {
+      poolMap.set(r.id, r);
+    }
+  };
+  addPool((firstRes.data as { restaurants?: Restaurant[] } | null)?.restaurants);
+
+  if (poolMap.size === 0) {
+    const tokens = normalizeRestNameForCompare(nameQuery)
+      .split(" ")
+      .filter((t) => t.length >= 2 && !RESTAURANT_NAME_STOP_WORDS.has(t));
+    const numTok = tokens.find((t) => /^\d+$/.test(t));
+    const kwTok = tokens.find((t) => !/^\d+$/.test(t));
+    const probeQueries = Array.from(new Set([numTok, kwTok].filter(Boolean) as string[]));
+
+    for (const pq of probeQueries.slice(0, 2)) {
+      const probeRes = await invokeTool(
+        "search_restaurants",
+        { q: pq, limit: 30 },
+        "mcp_streamable_http",
+      );
+      addPool((probeRes.data as { restaurants?: Restaurant[] } | null)?.restaurants);
+    }
+
+    if (poolMap.size === 0) {
+      const allRes = await invokeTool(
+        "search_restaurants",
+        { limit: 50 },
+        "mcp_streamable_http",
+      );
+      addPool((allRes.data as { restaurants?: Restaurant[] } | null)?.restaurants);
+    }
+  }
+
+  const scored = Array.from(poolMap.values())
+    .map((r) => ({
+      rest: r,
+      ...scoreRestaurantNameMatch(nameQuery, r.name),
+    }))
+    .sort((a, b) => {
+      if (a.isExact !== b.isExact) return a.isExact ? -1 : 1;
+      if (Math.abs(b.score - a.score) > 0.25) return b.score - a.score;
+      if (a.rest.city === city && b.rest.city !== city) return -1;
+      if (b.rest.city === city && a.rest.city !== city) return 1;
+      if (a.rest.is_open !== b.rest.is_open) return a.rest.is_open ? -1 : 1;
+      return b.rest.rating - a.rest.rating;
+    });
+
+  const exactHit = scored.find((s) => s.isExact);
+  if (exactHit) {
+    return { exactMatch: exactHit.rest, closeMatches: [] };
+  }
+
+  const closeMatches = scored
+    .filter((s) => s.score >= 4)
+    .filter((s) => !cityLocked || s.rest.city === city || s.score >= 7.5)
+    .slice(0, 4)
+    .map((s) => s.rest);
+
+  return { exactMatch: null, closeMatches };
+}
+
+async function findRelevantSafeAlternatives(
+  requestedPhrase: string,
+  similarMatches: string[],
+  constraints: TurnConstraints,
+  invokeTool: InvokeToolFn,
+): Promise<{
+  alternatives: Array<{ dish: Dish; restaurant: Restaurant }>;
+  categoryLabel: string;
+}> {
+  const { queries, label } = getSimilarityQueriesForDish(
+    requestedPhrase,
+    similarMatches,
+    constraints.diet,
+  );
+  const found: Array<{ dish: Dish; restaurant: Restaurant }> = [];
+  const seenBaseNames = new Set<string>();
+
+  for (const kw of queries) {
+    if (found.length >= 5) break;
+    const searchArgs: Record<string, unknown> = {
+      q: kw,
+      openOnly: true,
+      limit: 20,
+    };
+    if (constraints.cityLocked) searchArgs.city = constraints.city;
+    else searchArgs.city = constraints.city;
+
+    let searchRes = await invokeTool(
+      "search_restaurants",
+      searchArgs,
+      "mcp_streamable_http",
+    );
+    let rests =
+      ((searchRes.data as { restaurants?: Restaurant[] } | null)?.restaurants) ?? [];
+
+    if (rests.length === 0 && !constraints.cityLocked) {
+      searchRes = await invokeTool(
+        "search_restaurants",
+        { q: kw, openOnly: true, limit: 20 },
+        "mcp_streamable_http",
+      );
+      rests =
+        ((searchRes.data as { restaurants?: Restaurant[] } | null)?.restaurants) ?? [];
+    }
+    if (rests.length === 0) continue;
+
+    const menuArgs: Record<string, unknown> = {
+      dishQuery: kw,
+      diet: constraints.diet,
+      excludeAllergens: constraints.allergens,
+      safeOnly: true,
+    };
+    if (constraints.budget !== null) menuArgs.maxPrice = constraints.budget;
+    if (constraints.minSpice !== undefined) menuArgs.minSpice = constraints.minSpice;
+    if (constraints.maxSpice !== undefined) menuArgs.maxSpice = constraints.maxSpice;
+
+    const menus = await batchGetMenus(rests.slice(0, 10), menuArgs, invokeTool);
+    for (const entry of menus) {
+      for (const d of entry.dishes) {
+        const baseKey = `${normalizeBaseDishName(d.name).toLowerCase()}@${entry.restaurant.id}`;
+        if (seenBaseNames.has(baseKey)) continue;
+        seenBaseNames.add(baseKey);
+        found.push({ dish: d, restaurant: entry.restaurant });
+        if (found.length >= 5) break;
+      }
+      if (found.length >= 5) break;
+    }
+  }
+
+  return { alternatives: found, categoryLabel: label };
+}
+
 export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalChatResult> {
   const { userId, bearerToken, message, history, mcpBaseUrl, signal, onEvent } = params;
   const trimmed = message.trim();
@@ -988,12 +1784,18 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
   const signals = parseHinglishIntent(trimmed);
   const profile = await getUserProfile(userId);
   const ctx = reconstructContext(history, profile);
+  const constraints = computeTurnConstraints(trimmed, signals, ctx, profile);
+  const safetyToolArgs: Record<string, unknown> = {};
+  if (constraints.diet) safetyToolArgs.diet = constraints.diet;
+  if (constraints.allergens.length > 0) {
+    safetyToolArgs.excludeAllergens = constraints.allergens;
+  }
 
   const toolTraces: ToolCallTrace[] = [];
   let attachedPreview: OrderPreview | null = null;
   let attachedOrder: OrderRecord | null = null;
 
-  const invokeTool = async (
+  const invokeTool: InvokeToolFn = async (
     name: string,
     args: Record<string, unknown>,
     transport: "mcp_streamable_http" | "backend_service",
@@ -1157,9 +1959,10 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
     const placeArgs: Record<string, unknown> = {
       confirmationId,
       explicitConfirm: true,
+      ...safetyToolArgs,
     };
     if (renewed) placeArgs.renewedBudgetConfirm = true;
-    const budgetCap = parseHinglishBudget(trimmed) ?? ctx.lastBudget;
+    const budgetCap = constraints.budget;
     if (budgetCap !== null && !/2,?000/.test(String(budgetCap))) {
       placeArgs.maxTotalRupees = budgetCap;
     }
@@ -1394,7 +2197,15 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
     if (usualItems.length === 0) {
       const recRes = await invokeTool(
         "get_recommendations",
-        { city: ctx.lastCity ?? profile?.preferred_city ?? "Bengaluru", limit: 4 },
+        {
+          city: constraints.city,
+          diet: constraints.diet,
+          allergens: constraints.allergens,
+          budgetRupees: constraints.budget,
+          minSpice: constraints.minSpice,
+          maxSpice: constraints.maxSpice,
+          limit: 4,
+        },
         "backend_service",
       );
       const picks =
@@ -1419,7 +2230,7 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
     for (const item of usualItems.slice(0, 4)) {
       const addRes = await invokeTool(
         "add_to_cart",
-        { dishId: item.dish_id, quantity: item.quantity },
+        { dishId: item.dish_id, quantity: item.quantity, ...safetyToolArgs },
         "mcp_streamable_http",
       );
       if (addRes.isError) {
@@ -1438,8 +2249,8 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
         `Could not add your usual items because of current safety/availability rules:\n• ${blockedLines.join("\n• ")}`,
       );
     }
-    const prevArgs: Record<string, unknown> = {};
-    if (ctx.lastBudget !== null) prevArgs.maxTotalRupees = ctx.lastBudget;
+    const prevArgs: Record<string, unknown> = { ...safetyToolArgs };
+    if (constraints.budget !== null) prevArgs.maxTotalRupees = constraints.budget;
     const prevRes = await invokeTool("preview_order", prevArgs, "mcp_streamable_http");
     if (prevRes.isError) {
       const err =
@@ -1468,7 +2279,7 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
     !isClearCartIntent(trimmed) &&
     !isUpdateQtyIntent(trimmed)
   ) {
-    const res = await invokeTool("view_cart", {}, "mcp_streamable_http");
+    const res = await invokeTool("view_cart", safetyToolArgs, "mcp_streamable_http");
     if (res.isError) return finish("Could not load your cart right now.");
     const cart = res.data as CartState;
     if (cart.items.length === 0) {
@@ -1613,8 +2424,8 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
   const wantsAdd = isAddIntent(trimmed, signals);
 
   if (wantsPreview && !wantsAdd) {
-    const budgetCap = parseHinglishBudget(trimmed) ?? ctx.lastBudget;
-    const previewArgs: Record<string, unknown> = {};
+    const budgetCap = constraints.budget;
+    const previewArgs: Record<string, unknown> = { ...safetyToolArgs };
     if (budgetCap !== null) previewArgs.maxTotalRupees = budgetCap;
 
     const res = await invokeTool("preview_order", previewArgs, "mcp_streamable_http");
@@ -1634,30 +2445,34 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
     return finish(formatPreviewSummary(res.data as OrderPreview, lang));
   }
 
+  const parsedRestRef = extractRestaurantReference(trimmed);
+
   // --- 11. Add Dish to Cart / Complete Dish Ordering Workflow ---
   if (wantsAdd) {
     const quantity = Math.max(1, Math.min(50, parseHinglishQuantity(trimmed) ?? 1));
     const explicitDishId = extractDishId(trimmed);
-    const explicitRestId = extractRestaurantId(trimmed);
     const ord = extractOrdinalIndex(trimmed);
-    const requestedCity = extractCity(trimmed);
-    const city = requestedCity ?? ctx.lastCity ?? profile?.preferred_city ?? "Bengaluru";
-    const effectiveDiet = normalizeDiet(profile?.diet_preference) ?? signals.diet ?? undefined;
-    const effectiveAllergens = Array.from(
-      new Set([...(profile?.allergens ?? []), ...signals.allergens]),
-    );
-    const catalogMatch = await matchCatalogDishes(trimmed, signals);
+    const city = constraints.city;
+    const effectiveDiet = constraints.diet;
+    const effectiveAllergens = constraints.allergens;
+    const dishSourceText = parsedRestRef.strippedText || trimmed;
+    const dishSignals =
+      parsedRestRef.nameQuery || parsedRestRef.explicitId
+        ? parseHinglishIntent(dishSourceText)
+        : signals;
+    const catalogMatch = await matchCatalogDishes(dishSourceText, dishSignals);
 
     // 11a. Generic meal ordering ("order dinner", "mere liye dinner order kar do", "मेरे कार्ट में खाना जोड़ो")
     if (isGenericMealRequest(catalogMatch, explicitDishId, ord)) {
-      const budget = parseHinglishBudget(trimmed) ?? ctx.lastBudget;
       const recArgs: Record<string, unknown> = {
         city,
         diet: effectiveDiet,
         allergens: effectiveAllergens,
+        minSpice: constraints.minSpice,
+        maxSpice: constraints.maxSpice,
         limit: 5,
       };
-      if (budget !== null) recArgs.budgetRupees = budget;
+      if (constraints.budget !== null) recArgs.budgetRupees = constraints.budget;
       const recRes = await invokeTool("get_recommendations", recArgs, "backend_service");
       if (recRes.isError) {
         return finish("Could not fetch safe meal recommendations right now.");
@@ -1666,25 +2481,93 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
       if (!payload.recommendations.length) {
         return finish(
           t(lang, {
-            en: `No safe meal options matched your filters in ${city}${budget ? ` within ₹${budget}` : ""}. Try increasing the budget or choosing another city.`,
-            hinglish: `${city} mein${budget ? ` ₹${budget} ke andar` : ""} aapke dietary/allergen filters ke hisaab se koi safe option nahi mila.`,
-            hi: `${city} में आपकी सुरक्षा शर्तों के अनुसार कोई भोजन विकल्प नहीं मिला।`,
+            en: `No safe meal options matched your active filters (${formatActiveFiltersSummary(constraints)}). Try increasing the budget or relaxing a filter.`,
+            hinglish: `Active filters (${formatActiveFiltersSummary(constraints)}) ke saath koi safe meal option nahi mila.`,
+            hi: `आपकी सक्रिय शर्तों (${formatActiveFiltersSummary(constraints)}) के अनुसार कोई भोजन विकल्प नहीं मिला।`,
           }),
         );
       }
       const lines = payload.recommendations
         .map(
           (r) =>
-            `• ${r.dish.name} (${r.dish.id}) from ${r.restaurant.name} (${r.restaurant.id}) — ₹${r.dish.price} (est. total ₹${r.estimated_total_rupees}, ${r.eta_minutes}m ETA)`,
+            `• ${r.dish.name} (${r.dish.id}) from ${r.restaurant.name} (${r.restaurant.id}) — ₹${r.dish.price} · ${formatDietLabel(r.dish)} · spice ${r.dish.spice_level}/5 (est. total ₹${r.estimated_total_rupees}, ${r.eta_minutes}m ETA)`,
         )
         .join("\n");
       return finish(
         t(lang, {
-          en: `Here are safe ${payload.meal_period.replace("_", " ")} options you can order in ${payload.city}:\n${lines}\nReply "add DXXXX" (or "order the first one") to add one to your cart.`,
+          en: `Here are safe ${payload.meal_period.replace("_", " ")} options in ${payload.city}:\n${lines}\nReply "add DXXXX" (or "order the first one") to add one to your cart.`,
           hinglish: `${payload.city} mein yeh safe options order kar sakte hain:\n${lines}\nCart mein add karne ke liye bolein "add DXXXX" ya "pahla add karo".`,
           hi: `${payload.city} में आप ये सुरक्षित विकल्प ऑर्डर कर सकते हैं:\n${lines}\nकार्ट में जोड़ने के लिए "add DXXXX" या "पहला जोड़ो" लिखें।`,
         }),
       );
+    }
+
+    // 11a-bis. Resolve explicit restaurant ID or named restaurant ("from Different Express 76" vs "from Tiffin Express 76")
+    let targetRestId: string | null =
+      parsedRestRef.explicitId ??
+      (parsedRestRef.usedContextRef && ctx.lastRestaurantIds[0] ? ctx.lastRestaurantIds[0] : null);
+
+    if (!targetRestId && parsedRestRef.nameQuery) {
+      const resolvedRest = await resolveNamedRestaurant(
+        parsedRestRef.nameQuery,
+        city,
+        constraints.cityLocked,
+        invokeTool,
+      );
+      if (resolvedRest.exactMatch) {
+        targetRestId = resolvedRest.exactMatch.id;
+      } else {
+        // Restaurant name did NOT exist verbatim -> NEVER auto-add! Verify live menus of close matches first.
+        const dishNeedle = catalogMatch.requestedPhrase ?? dishSignals.requestedDish ?? "";
+        const candidateMatches: Array<{ rest: Restaurant; dishes: Dish[] }> = [];
+        for (const closeRest of resolvedRest.closeMatches) {
+          const menuArgs: Record<string, unknown> = {
+            restaurantId: closeRest.id,
+            diet: effectiveDiet,
+            excludeAllergens: effectiveAllergens,
+            safeOnly: true,
+          };
+          if (dishNeedle) menuArgs.dishQuery = dishNeedle;
+          if (constraints.budget !== null) menuArgs.maxPrice = constraints.budget;
+          if (constraints.minSpice !== undefined) menuArgs.minSpice = constraints.minSpice;
+          if (constraints.maxSpice !== undefined) menuArgs.maxSpice = constraints.maxSpice;
+
+          const menuRes = await invokeTool("get_menu", menuArgs, "mcp_streamable_http");
+          if (!menuRes.isError && menuRes.data) {
+            const payload = menuRes.data as { restaurant: Restaurant; dishes: Dish[] };
+            candidateMatches.push({ rest: payload.restaurant, dishes: payload.dishes });
+          }
+        }
+
+        const suggestionBlocks = candidateMatches
+          .map(({ rest, dishes }) => {
+            const statusText = rest.is_open ? "Open" : "CLOSED";
+            if (dishes.length === 0) {
+              return `• ${rest.name} (${rest.id}, ${rest.city}, ${statusText}) — no ${dishNeedle || "dishes"} matching active filters (${formatActiveFiltersSummary(constraints)})`;
+            }
+            const dishList = dishes
+              .slice(0, 4)
+              .map(
+                (d) =>
+                  `  - ${d.name} (${d.id}) — ₹${d.price} · ${formatDietLabel(d)} · spice ${d.spice_level}/5`,
+              )
+              .join("\n");
+            return `• Did you mean **${rest.name} (${rest.id})** (${rest.city} · ${rest.cuisine} · ${statusText})?\n${dishList}`;
+          })
+          .join("\n");
+
+        const closeNote = suggestionBlocks
+          ? `\n\n${suggestionBlocks}\nReply "order ${dishNeedle || "DXXXX"} from RXXX" or "add DXXXX" to confirm.`
+          : "\nTry searching restaurants by city or cuisine to pick an open restaurant.";
+
+        return finish(
+          t(lang, {
+            en: `I couldn't find any restaurant named "${parsedRestRef.nameQuery}" in our catalog, so I did not add anything to your cart.${closeNote}`,
+            hinglish: `Hamare catalog mein "${parsedRestRef.nameQuery}" naam ka koi restaurant nahi mila, isliye maine cart mein kuch add nahi kiya.${closeNote}`,
+            hi: `हमारे कैटलॉग में "${parsedRestRef.nameQuery}" नाम का कोई रेस्टोरेंट नहीं मिला, इसलिए मैंने कार्ट में कुछ नहीं जोड़ा।${closeNote}`,
+          }),
+        );
+      }
     }
 
     let resolvedDishId: string | null = explicitDishId;
@@ -1699,83 +2582,42 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
       const hasCatalogHit =
         catalogMatch.exactMatches.length > 0 || catalogMatch.fuzzyMatches.length > 0;
 
-      // 11b. Dish NOT in catalog (e.g. "chicken fried rice") -> NEVER add wrong dish; suggest real safe similar options via /mcp
+      // 11b. Dish NOT in catalog (e.g. "chicken fried", "chicken fried rice") -> NEVER substitute/auto-add; offer safe relevant alternatives via /mcp
       if (!hasCatalogHit) {
-        const similarTokenQuery =
-          catalogMatch.similarMatches[0]
-            ? catalogMatch.similarMatches[0]
-                .toLowerCase()
-                .split(/\s+/)
-                .filter((tok) => !PROTEIN_OR_KEY_MODIFIERS.has(tok) && tok.length >= 4)
-                .slice(-2)
-                .join(" ") || catalogMatch.similarMatches[0].toLowerCase()
-            : catalogMatch.requestedPhrase.split(/\s+/).slice(-1)[0];
-
-        const simSearchRes = await invokeTool(
-          "search_restaurants",
-          { q: similarTokenQuery, city, openOnly: true, limit: 4 },
-          "mcp_streamable_http",
+        const { alternatives, categoryLabel } = await findRelevantSafeAlternatives(
+          catalogMatch.requestedPhrase,
+          catalogMatch.similarMatches,
+          constraints,
+          invokeTool,
         );
-        let simRestaurants =
-          ((simSearchRes.data as { restaurants?: Restaurant[] } | null)?.restaurants) ?? [];
-        if (simRestaurants.length === 0) {
-          const widerSimRes = await invokeTool(
-            "search_restaurants",
-            { q: similarTokenQuery, openOnly: true, limit: 4 },
-            "mcp_streamable_http",
-          );
-          simRestaurants =
-            ((widerSimRes.data as { restaurants?: Restaurant[] } | null)?.restaurants) ?? [];
-        }
-
-        const safeSimilar: Array<{ dish: Dish; restaurant: Restaurant }> = [];
-        for (const rest of simRestaurants.slice(0, 3)) {
-          const menuRes = await invokeTool(
-            "get_menu",
-            {
-              restaurantId: rest.id,
-              dishQuery: similarTokenQuery,
-              diet: effectiveDiet,
-              allergens: effectiveAllergens,
-              safeOnly: true,
-            },
-            "mcp_streamable_http",
-          );
-          const safeDishes = ((menuRes.data as { dishes?: Dish[] } | null)?.dishes) ?? [];
-          for (const d of safeDishes) {
-            if (safeSimilar.length < 5 && !safeSimilar.some((s) => s.dish.name === d.name)) {
-              safeSimilar.push({ dish: d, restaurant: rest });
-            }
-          }
-        }
-
         const reqLabel = catalogMatch.requestedPhrase;
-        if (safeSimilar.length > 0) {
-          const lines = safeSimilar
+        const filterSummary = formatActiveFiltersSummary(constraints);
+        if (alternatives.length > 0) {
+          const lines = alternatives
             .map(
               (s) =>
-                `• ${s.dish.name} (${s.dish.id}) from ${s.restaurant.name} (${s.restaurant.id}, ${s.restaurant.city}) — ₹${s.dish.price} · ${formatDietLabel(s.dish)}`,
+                `• ${s.dish.name} (${s.dish.id}) from ${s.restaurant.name} (${s.restaurant.id}, ${s.restaurant.city}) — ₹${s.dish.price} · ${formatDietLabel(s.dish)} · spice ${s.dish.spice_level}/5`,
             )
             .join("\n");
           return finish(
             t(lang, {
-              en: `"${reqLabel}" is not available in our restaurant catalog, so I did not add anything to your cart.\n\nHere are safe similar dishes currently available:\n${lines}\nReply "add DXXXX" to add one.`,
-              hinglish: `"${reqLabel}" hamare catalog mein available nahi hai, isliye maine cart mein kuch add nahi kiya.\n\nYeh safe similar dishes available hain:\n${lines}\nAdd karne ke liye bolein "add DXXXX".`,
-              hi: `"${reqLabel}" हमारे कैटलॉग में उपलब्ध नहीं है, इसलिए मैंने कार्ट में कुछ नहीं जोड़ा।\n\nये मिलती-जुलती सुरक्षित डिशें उपलब्ध हैं:\n${lines}\nजोड़ने के लिए "add DXXXX" लिखें।`,
+              en: `"${reqLabel}" is not available in our restaurant catalog, so I did not add anything to your cart.\n\nSafe similar alternatives (${categoryLabel}, not an exact match — active filters: ${filterSummary}):\n${lines}\nReply "add DXXXX" if you'd like one of these instead.`,
+              hinglish: `"${reqLabel}" hamare catalog mein available nahi hai, isliye maine cart mein kuch add nahi kiya.\n\nYeh safe similar dishes (${categoryLabel}) available hain (${filterSummary}):\n${lines}\nAdd karne ke liye bolein "add DXXXX".`,
+              hi: `"${reqLabel}" हमारे कैटलॉग में उपलब्ध नहीं है, इसलिए मैंने कार्ट में कुछ नहीं जोड़ा।\n\nये मिलती-जुलती सुरक्षित डिशें (${categoryLabel}) उपलब्ध हैं:\n${lines}\nजोड़ने के लिए "add DXXXX" लिखें।`,
             }),
           );
         }
 
         return finish(
           t(lang, {
-            en: `"${reqLabel}" is not available in our restaurant catalog matching your safety filters (diet: ${effectiveDiet ?? "any"}, allergens excluded: ${effectiveAllergens.join(", ") || "none"}), so nothing was added to your cart.`,
-            hinglish: `"${reqLabel}" aapke safety filters (diet: ${effectiveDiet ?? "any"}, allergens excluded: ${effectiveAllergens.join(", ") || "none"}) ke saath available nahi hai, isliye kuch add nahi kiya.`,
-            hi: `"${reqLabel}" आपकी सुरक्षा शर्तों के अनुसार उपलब्ध नहीं है, इसलिए कार्ट में कुछ नहीं जोड़ा गया।`,
+            en: `"${reqLabel}" is not available in our restaurant catalog and no safe ${categoryLabel} matched your active filters (${filterSummary}), so nothing was added to your cart.`,
+            hinglish: `"${reqLabel}" aapke active filters (${filterSummary}) ke saath available nahi hai, isliye kuch add nahi kiya.`,
+            hi: `"${reqLabel}" आपकी सक्रिय शर्तों (${filterSummary}) के अनुसार उपलब्ध नहीं है, इसलिए कार्ट में कुछ नहीं जोड़ा गया।`,
           }),
         );
       }
 
-      // 11c. Real catalog match (exact or fuzzy spelling fix) -> search /mcp & check safe menu
+      // 11c. Real catalog dish match -> check live /mcp restaurant menus respecting ALL active filters
       const isFuzzy = catalogMatch.exactMatches.length === 0 && catalogMatch.fuzzyMatches.length > 0;
       const searchTerm = isFuzzy
         ? catalogMatch.fuzzyMatches[0]
@@ -1789,60 +2631,66 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
       }
 
       const matchingOptions: Array<{ dish: Dish; restaurant: Restaurant }> = [];
+      let closedRestaurantHit: Restaurant | null = null;
 
-      if (explicitRestId) {
-        const menuRes = await invokeTool(
-          "get_menu",
-          {
-            restaurantId: explicitRestId,
-            dishQuery: searchTerm,
-            diet: effectiveDiet,
-            allergens: effectiveAllergens,
-            safeOnly: true,
-          },
-          "mcp_streamable_http",
-        );
+      if (targetRestId) {
+        const menuArgs: Record<string, unknown> = {
+          restaurantId: targetRestId,
+          dishQuery: searchTerm,
+          diet: effectiveDiet,
+          excludeAllergens: effectiveAllergens,
+          safeOnly: true,
+        };
+        if (constraints.budget !== null) menuArgs.maxPrice = constraints.budget;
+        if (constraints.minSpice !== undefined) menuArgs.minSpice = constraints.minSpice;
+        if (constraints.maxSpice !== undefined) menuArgs.maxSpice = constraints.maxSpice;
+
+        const menuRes = await invokeTool("get_menu", menuArgs, "mcp_streamable_http");
         if (!menuRes.isError && menuRes.data) {
           const payload = menuRes.data as { restaurant: Restaurant; dishes: Dish[] };
-          for (const d of payload.dishes) {
-            matchingOptions.push({ dish: d, restaurant: payload.restaurant });
+          if (!payload.restaurant.is_open) {
+            closedRestaurantHit = payload.restaurant;
+          } else {
+            for (const d of payload.dishes) {
+              matchingOptions.push({ dish: d, restaurant: payload.restaurant });
+            }
           }
         }
       } else {
         const searchRes = await invokeTool(
           "search_restaurants",
-          { q: searchTerm, city, openOnly: true, limit: 5 },
+          { q: searchTerm, city, openOnly: true, limit: 50 },
           "mcp_streamable_http",
         );
         let candidates =
           ((searchRes.data as { restaurants?: Restaurant[] } | null)?.restaurants) ?? [];
 
-        // Broaden across all cities if the user's preferred city has no open match
-        if (candidates.length === 0 && !requestedCity) {
+        // Broaden across cities ONLY when no city was explicitly specified or locked in conversation context
+        if (candidates.length === 0 && !constraints.cityLocked) {
           const widerRes = await invokeTool(
             "search_restaurants",
-            { q: searchTerm, openOnly: true, limit: 5 },
+            { q: searchTerm, openOnly: true, limit: 50 },
             "mcp_streamable_http",
           );
           candidates =
             ((widerRes.data as { restaurants?: Restaurant[] } | null)?.restaurants) ?? [];
         }
 
-        for (const rest of candidates.slice(0, 4)) {
-          const menuRes = await invokeTool(
-            "get_menu",
-            {
-              restaurantId: rest.id,
-              dishQuery: searchTerm,
-              diet: effectiveDiet,
-              allergens: effectiveAllergens,
-              safeOnly: true,
-            },
-            "mcp_streamable_http",
-          );
-          const safeDishes = ((menuRes.data as { dishes?: Dish[] } | null)?.dishes) ?? [];
-          if (safeDishes.length > 0) {
-            matchingOptions.push({ dish: safeDishes[0], restaurant: rest });
+        const menuArgs: Record<string, unknown> = {
+          dishQuery: searchTerm,
+          diet: effectiveDiet,
+          excludeAllergens: effectiveAllergens,
+          safeOnly: true,
+        };
+        if (constraints.budget !== null) menuArgs.maxPrice = constraints.budget;
+        if (constraints.minSpice !== undefined) menuArgs.minSpice = constraints.minSpice;
+        if (constraints.maxSpice !== undefined) menuArgs.maxSpice = constraints.maxSpice;
+
+        const checkedMenus = await batchGetMenus(candidates, menuArgs, invokeTool);
+        for (const entry of checkedMenus) {
+          if (!entry.restaurant.is_open) continue;
+          if (entry.dishes.length > 0) {
+            matchingOptions.push({ dish: entry.dishes[0], restaurant: entry.restaurant });
           }
         }
       }
@@ -1851,27 +2699,34 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
         resolvedDishId = matchingOptions[0].dish.id;
         alternateOptions = matchingOptions.slice(1, 3);
       } else {
-        const recRes = await invokeTool(
-          "get_recommendations",
-          { city, diet: effectiveDiet, allergens: effectiveAllergens, limit: 4 },
-          "backend_service",
+        const filterSummary = formatActiveFiltersSummary(constraints);
+        if (closedRestaurantHit) {
+          return finish(
+            `I couldn't add "${searchTerm}" because ${closedRestaurantHit.name} (${closedRestaurantHit.id}) is currently CLOSED. Active filters: ${filterSummary}.`,
+          );
+        }
+
+        const { alternatives, categoryLabel } = await findRelevantSafeAlternatives(
+          searchTerm,
+          catalogMatch.similarMatches,
+          constraints,
+          invokeTool,
         );
-        const picks =
-          (recRes.data as ContextualRecommendationsResponse | null)?.recommendations ?? [];
-        const altLines = picks
+        const altLines = alternatives
           .map(
             (p) =>
-              `• ${p.dish.name} (${p.dish.id}) from ${p.restaurant.name} (${p.restaurant.id}) — ₹${p.dish.price}`,
+              `• ${p.dish.name} (${p.dish.id}) from ${p.restaurant.name} (${p.restaurant.id}, ${p.restaurant.city}) — ₹${p.dish.price} · ${formatDietLabel(p.dish)} · spice ${p.dish.spice_level}/5`,
           )
           .join("\n");
         const altSection = altLines
-          ? `\n\nSafe alternatives you can order instead:\n${altLines}`
-          : "";
+          ? `\n\nSafe similar alternatives (${categoryLabel}, not an exact match for "${searchTerm}"):\n${altLines}\nReply "add DXXXX" if you want one of these instead.`
+          : `\n\nNo safe ${categoryLabel} matched all active filters (${filterSummary}) in ${city}.`;
+
         return finish(
           t(lang, {
-            en: `I couldn't add "${searchTerm}" because no open restaurant serves a version matching your safety filters (diet: ${effectiveDiet ?? "any"}, allergens excluded: ${effectiveAllergens.join(", ") || "none"}).${altSection}`,
-            hinglish: `"${searchTerm}" add nahi ho saka kyunki aapke safety filters (diet: ${effectiveDiet ?? "any"}, allergens excluded: ${effectiveAllergens.join(", ") || "none"}) ke saath koi open option nahi mila.${altSection}`,
-            hi: `"${searchTerm}" नहीं जोड़ा जा सका क्योंकि आपकी सुरक्षा शर्तों (आहार: ${effectiveDiet ?? "any"}, एलर्जी: ${effectiveAllergens.join(", ") || "none"}) के अनुसार कोई खुला विकल्प नहीं मिला।${altSection}`,
+            en: `I couldn't add "${searchTerm}" because no open restaurant ${targetRestId ? `at ${targetRestId} ` : `in ${city} `}currently serves a match under your active filters (${filterSummary}).${altSection}`,
+            hinglish: `"${searchTerm}" add nahi ho saka kyunki ${targetRestId ?? city} mein active filters (${filterSummary}) ke saath koi open match nahi mila.${altSection}`,
+            hi: `"${searchTerm}" नहीं जोड़ा जा सका क्योंकि सक्रिय शर्तों (${filterSummary}) के अनुसार कोई खुला विकल्प नहीं मिला।${altSection}`,
           }),
         );
       }
@@ -1893,7 +2748,7 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
 
     const addRes = await invokeTool(
       "add_to_cart",
-      { dishId: resolvedDishId, quantity },
+      { dishId: resolvedDishId, quantity, ...safetyToolArgs },
       "mcp_streamable_http",
     );
     if (addRes.isError) {
@@ -1911,7 +2766,7 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
     }
 
     // Verify live cart state immediately via /mcp view_cart
-    const viewRes = await invokeTool("view_cart", {}, "mcp_streamable_http");
+    const viewRes = await invokeTool("view_cart", safetyToolArgs, "mcp_streamable_http");
     const addPayload = addRes.data as { added_dish?: string; cart?: CartState };
     const dishLabel = addPayload.added_dish ?? resolvedDishId;
     const cart = (!viewRes.isError ? (viewRes.data as CartState) : addPayload.cart) ?? addPayload.cart;
@@ -1927,8 +2782,8 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
         : "";
 
     if (wantsPreview) {
-      const budgetCap = parseHinglishBudget(trimmed) ?? ctx.lastBudget;
-      const prevArgs: Record<string, unknown> = {};
+      const budgetCap = constraints.budget;
+      const prevArgs: Record<string, unknown> = { ...safetyToolArgs };
       if (budgetCap !== null) prevArgs.maxTotalRupees = budgetCap;
       const prevRes = await invokeTool("preview_order", prevArgs, "mcp_streamable_http");
       if (!prevRes.isError) {
@@ -1963,39 +2818,54 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
   }
 
   // --- 12. Browse Menu ---
-  if (isMenuIntent(trimmed) || extractRestaurantId(trimmed)) {
+  if (isMenuIntent(trimmed) || parsedRestRef.explicitId) {
     const ord = extractOrdinalIndex(trimmed);
-    const restId =
-      extractRestaurantId(trimmed) ??
-      (ord !== null && ctx.lastRestaurantIds[ord] ? ctx.lastRestaurantIds[ord] : null) ??
-      ctx.lastRestaurantIds[0] ??
-      null;
+    let restId: string | null =
+      parsedRestRef.explicitId ??
+      (ord !== null && ctx.lastRestaurantIds[ord] ? ctx.lastRestaurantIds[ord] : null);
+
+    if (!restId && parsedRestRef.nameQuery) {
+      const resolvedRest = await resolveNamedRestaurant(
+        parsedRestRef.nameQuery,
+        constraints.city,
+        constraints.cityLocked,
+        invokeTool,
+      );
+      if (resolvedRest.exactMatch) {
+        restId = resolvedRest.exactMatch.id;
+      } else if (resolvedRest.closeMatches.length > 0) {
+        const suggestions = resolvedRest.closeMatches
+          .map((r) => `• ${r.name} (${r.id}, ${r.city} · ${r.is_open ? "Open" : "CLOSED"})`)
+          .join("\n");
+        return finish(
+          `I couldn't find any restaurant named "${parsedRestRef.nameQuery}". Did you mean one of these?\n${suggestions}\nSay "show menu of RXXX" to browse its menu.`,
+        );
+      }
+    }
+
+    if (!restId) {
+      restId = ctx.lastRestaurantIds[0] ?? null;
+    }
 
     if (!restId) {
       return finish(
         t(lang, {
-          en: "Tell me which restaurant ID (e.g. 'menu of R001') or search restaurants first so I can open its menu.",
-          hinglish: "Restaurant ID batayein (jaise 'R001 ka menu dikhao') ya pehle restaurant search karein.",
-          hi: "कृपया रेस्टोरेंट ID बताएँ (जैसे 'R001 मेन्यू') या पहले रेस्टोरेंट खोजें।",
+          en: "Tell me which restaurant ID or name (e.g. 'menu of R001') or search restaurants first so I can open its menu.",
+          hinglish: "Restaurant ID ya naam batayein (jaise 'R001 ka menu dikhao') ya pehle restaurant search karein.",
+          hi: "कृपया रेस्टोरेंट ID या नाम बताएँ (जैसे 'R001 मेन्यू') या पहले रेस्टोरेंट खोजें।",
         }),
       );
     }
 
-    const budget = parseHinglishBudget(trimmed);
-    const spice = extractSpicePreference(trimmed);
-    const effectiveDiet = normalizeDiet(profile?.diet_preference) ?? signals.diet ?? undefined;
-    const effectiveAllergens = Array.from(
-      new Set([...(profile?.allergens ?? []), ...signals.allergens]),
-    );
     const menuArgs: Record<string, unknown> = {
       restaurantId: restId,
-      diet: effectiveDiet,
-      allergens: effectiveAllergens,
+      diet: constraints.diet,
+      excludeAllergens: constraints.allergens,
       safeOnly: true,
     };
-    if (budget !== null) menuArgs.maxPrice = budget;
-    if (spice === "spicy") menuArgs.minSpice = 3;
-    if (spice === "mild") menuArgs.maxSpice = 2;
+    if (constraints.budget !== null) menuArgs.maxPrice = constraints.budget;
+    if (constraints.minSpice !== undefined) menuArgs.minSpice = constraints.minSpice;
+    if (constraints.maxSpice !== undefined) menuArgs.maxSpice = constraints.maxSpice;
 
     const menuRes = await invokeTool("get_menu", menuArgs, "mcp_streamable_http");
     if (menuRes.isError) {
@@ -2003,10 +2873,10 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
     }
     const payload = menuRes.data as { restaurant: Restaurant; dishes: Dish[] };
     const statusLabel = payload.restaurant.is_open ? "Open" : "CLOSED";
-    const topDishes = payload.dishes.slice(0, 6);
+    const topDishes = payload.dishes.slice(0, 8);
     if (topDishes.length === 0) {
       return finish(
-        `${payload.restaurant.name} (${payload.restaurant.id}, ${statusLabel}) has no dishes matching your active safety/price filters.`,
+        `${payload.restaurant.name} (${payload.restaurant.id}, ${statusLabel}) has no dishes matching your active filters (${formatActiveFiltersSummary(constraints)}).`,
       );
     }
     const lines = topDishes
@@ -2017,7 +2887,7 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
       .join("\n");
     return finish(
       t(lang, {
-        en: `${payload.restaurant.name} (${payload.restaurant.id}) — ${payload.restaurant.cuisine}, ${statusLabel}:\n${lines}\nSay "add DXXXX" or "add the first one" to add to your cart.`,
+        en: `${payload.restaurant.name} (${payload.restaurant.id}) — ${payload.restaurant.cuisine}, ${statusLabel} (filters: ${formatActiveFiltersSummary(constraints)}):\n${lines}\nSay "add DXXXX" or "add the first one" to add to your cart.`,
         hinglish: `${payload.restaurant.name} (${payload.restaurant.id}) — ${payload.restaurant.cuisine}, ${statusLabel}:\n${lines}\nAdd karne ke liye bolein "add DXXXX" ya "pahla add karo".`,
         hi: `${payload.restaurant.name} (${payload.restaurant.id}) — ${payload.restaurant.cuisine}, ${statusLabel}:\n${lines}\nजोड़ने के लिए "add DXXXX" या "पहला जोड़ो" लिखें।`,
       }),
@@ -2026,16 +2896,14 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
 
   // --- 13. Recommendations ---
   if (isRecommendIntent(trimmed)) {
-    const city = extractCity(trimmed) ?? ctx.lastCity ?? profile?.preferred_city ?? "Bengaluru";
-    const budget = parseHinglishBudget(trimmed) ?? ctx.lastBudget;
-    const effectiveDiet = signals.diet ?? normalizeDiet(profile?.diet_preference) ?? undefined;
-    const effectiveAllergens = Array.from(
-      new Set([...(profile?.allergens ?? []), ...signals.allergens]),
-    );
+    const city = constraints.city;
+    const budget = constraints.budget;
     const recArgs: Record<string, unknown> = {
       city,
-      diet: effectiveDiet,
-      allergens: effectiveAllergens,
+      diet: constraints.diet,
+      allergens: constraints.allergens,
+      minSpice: constraints.minSpice,
+      maxSpice: constraints.maxSpice,
       limit: 5,
     };
     if (budget !== null) recArgs.budgetRupees = budget;
@@ -2048,16 +2916,16 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
     if (payload.recommendations.length === 0) {
       return finish(
         t(lang, {
-          en: `No safe dishes found in ${city}${budget ? ` within ₹${budget} total` : ""} matching your dietary/allergen filters. Try increasing the budget or another city.`,
-          hinglish: `${city} mein${budget ? ` ₹${budget} ke andar` : ""} aapke dietary/allergen filters ke hisaab se koi safe dish nahi mili. Budget thoda badha kar try karein.`,
-          hi: `${city} में${budget ? ` ₹${budget} के अंदर` : ""} आपकी सुरक्षा शर्तों के अनुसार कोई डिश नहीं मिली। कृपया बजट बढ़ाकर देखें।`,
+          en: `No safe dishes found matching your filters (${formatActiveFiltersSummary(constraints)}). Try increasing the budget or relaxing a filter.`,
+          hinglish: `Active filters (${formatActiveFiltersSummary(constraints)}) ke hisaab se koi safe dish nahi mili. Budget thoda badha kar try karein.`,
+          hi: `आपकी सक्रिय शर्तों (${formatActiveFiltersSummary(constraints)}) के अनुसार कोई डिश नहीं मिली। कृपया बजट बढ़ाकर देखें।`,
         }),
       );
     }
     const lines = payload.recommendations
       .map(
         (r) =>
-          `• ${r.dish.name} (${r.dish.id}) from ${r.restaurant.name} (${r.restaurant.id}) — ₹${r.dish.price} (est. total ₹${r.estimated_total_rupees}, ${r.eta_minutes}m ETA)`,
+          `• ${r.dish.name} (${r.dish.id}) from ${r.restaurant.name} (${r.restaurant.id}) — ₹${r.dish.price} · ${formatDietLabel(r.dish)} · spice ${r.dish.spice_level}/5 (est. total ₹${r.estimated_total_rupees}, ${r.eta_minutes}m ETA)`,
       )
       .join("\n");
     const weatherNote = payload.weather
@@ -2065,26 +2933,36 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
       : "";
     return finish(
       t(lang, {
-        en: `Safe ${payload.meal_period.replace("_", " ")} picks in ${payload.city}${weatherNote}:\n${lines}\nReply "add DXXXX" (or "add the first one") to add to cart.`,
+        en: `Safe ${payload.meal_period.replace("_", " ")} picks in ${payload.city}${weatherNote} (${formatActiveFiltersSummary(constraints)}):\n${lines}\nReply "add DXXXX" (or "add the first one") to add to cart.`,
         hinglish: `${payload.city} ke liye safe ${payload.meal_period.replace("_", " ")} suggestions${weatherNote}:\n${lines}\nAdd karne ke liye bolein "add DXXXX" ya "pahla add karo".`,
         hi: `${payload.city} के लिए सुरक्षित सुझाव${weatherNote}:\n${lines}\nजोड़ने के लिए "add DXXXX" या "पहला जोड़ो" लिखें।`,
       }),
     );
   }
 
-  // --- 14. Restaurant Search (optionally chained with safe menu lookup) ---
+  // --- 14. Multi-Restaurant Discovery (checks menus across ALL matching restaurants) ---
   const parsedCity = extractCity(trimmed);
   const parsedCuisine = extractCuisine(trimmed) ?? signals.requestedCuisine;
-  if (isRestaurantSearchIntent(trimmed, signals, Boolean(parsedCity), Boolean(parsedCuisine))) {
-    const city = parsedCity ?? ctx.lastCity ?? profile?.preferred_city ?? "Bengaluru";
+  if (
+    isRestaurantSearchIntent(
+      trimmed,
+      signals,
+      Boolean(parsedCity),
+      Boolean(parsedCuisine),
+    )
+  ) {
+    const city = constraints.city;
     const openOnly = !/\bclosed\b|बंद/i.test(trimmed);
     const searchArgs: Record<string, unknown> = {
       city,
       openOnly,
-      limit: 5,
+      limit: 50,
     };
     if (parsedCuisine) searchArgs.cuisine = parsedCuisine;
-    const dishQuery = await extractDishQuery(trimmed, signals);
+    const dishQuery = await extractDishQuery(
+      parsedRestRef.strippedText || trimmed,
+      signals,
+    );
     if (dishQuery && !parsedCuisine) searchArgs.q = dishQuery;
 
     const searchRes = await invokeTool(
@@ -2098,10 +2976,9 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
     };
     let restaurants = payload.restaurants ?? [];
     if (restaurants.length === 0 && parsedCuisine) {
-      // Retry without openOnly restriction to give an honest explanation if closed
       const retryRes = await invokeTool(
         "search_restaurants",
-        { city, cuisine: parsedCuisine, limit: 4 },
+        { city, cuisine: parsedCuisine, limit: 20 },
         "mcp_streamable_http",
       );
       restaurants =
@@ -2111,55 +2988,158 @@ export async function runLocalChatTurn(params: LocalChatParams): Promise<LocalCh
     if (restaurants.length === 0) {
       return finish(
         t(lang, {
-          en: `No restaurants matched your search in ${city}${parsedCuisine ? ` for ${parsedCuisine}` : ""}. Available cities: ${Object.keys(CITY_DEFAULT_COORDS).join(", ")}.`,
+          en: `No restaurants matched your search (${formatActiveFiltersSummary(constraints)}${parsedCuisine ? ` | cuisine: ${parsedCuisine}` : ""}${dishQuery ? ` | dish: ${dishQuery}` : ""}). Available cities: ${Object.keys(CITY_DEFAULT_COORDS).join(", ")}.`,
           hinglish: `${city}${parsedCuisine ? ` (${parsedCuisine})` : ""} mein koi matching restaurant nahi mila. Cities: ${Object.keys(CITY_DEFAULT_COORDS).join(", ")}.`,
           hi: `${city} में कोई मिलता-जुलता रेस्टोरेंट नहीं मिला। उपलब्ध शहर: ${Object.keys(CITY_DEFAULT_COORDS).join(", ")}।`,
         }),
       );
     }
 
+    const needsMenuFilter = Boolean(
+      constraints.diet ||
+        constraints.allergens.length > 0 ||
+        constraints.budget !== null ||
+        constraints.minSpice !== undefined ||
+        constraints.maxSpice !== undefined ||
+        dishQuery,
+    );
+
+    if (needsMenuFilter) {
+      const openCandidates = restaurants.filter((r) => r.is_open);
+      const menuFilterArgs: Record<string, unknown> = {
+        diet: constraints.diet,
+        excludeAllergens: constraints.allergens,
+        safeOnly: true,
+      };
+      if (dishQuery && !parsedCuisine) menuFilterArgs.dishQuery = dishQuery;
+      if (constraints.budget !== null) menuFilterArgs.maxPrice = constraints.budget;
+      if (constraints.minSpice !== undefined) menuFilterArgs.minSpice = constraints.minSpice;
+      if (constraints.maxSpice !== undefined) menuFilterArgs.maxSpice = constraints.maxSpice;
+
+      const checkedMenus = await batchGetMenus(
+        openCandidates,
+        menuFilterArgs,
+        invokeTool,
+      );
+      const qualifying = checkedMenus.filter((m) => m.dishes.length > 0);
+
+      if (qualifying.length > 0) {
+        const blocks = qualifying
+          .slice(0, 8)
+          .map(({ restaurant: r, dishes }) => {
+            const dishLines = dishes
+              .slice(0, 3)
+              .map(
+                (d) =>
+                  `  - ${d.name} (${d.id}) — ₹${d.price} · ${formatDietLabel(d)} · spice ${d.spice_level}/5`,
+              )
+              .join("\n");
+            const moreCount =
+              dishes.length > 3 ? `\n  ... +${dishes.length - 3} more matching dish(es)` : "";
+            return `• ${r.name} (${r.id}) — ${r.cuisine} · ★${r.rating} · Open\n${dishLines}${moreCount}`;
+          })
+          .join("\n");
+
+        const moreRestNote =
+          qualifying.length > 8
+            ? `\n(Showing top 8 of ${qualifying.length} matching open restaurants.)`
+            : "";
+
+        return finish(
+          t(lang, {
+            en: `Found ${qualifying.length} open restaurant(s) in ${city} matching your filters (${formatActiveFiltersSummary(constraints)}):\n${blocks}${moreRestNote}\nSay "add DXXXX" to order a dish, or "show menu of ${qualifying[0].restaurant.id}" for full options.`,
+            hinglish: `${city} mein ${qualifying.length} open restaurant(s) aur dishes mile (${formatActiveFiltersSummary(constraints)}):\n${blocks}${moreRestNote}\nOrder karne ke liye "add DXXXX" ya menu ke liye "show menu of ${qualifying[0].restaurant.id}" bolein.`,
+            hi: `${city} में आपकी शर्तों के अनुसार ${qualifying.length} खुले रेस्टोरेंट और डिशें मिलीं (${formatActiveFiltersSummary(constraints)}):\n${blocks}${moreRestNote}\nऑर्डर करने के लिए "add DXXXX" लिखें।`,
+          }),
+        );
+      }
+
+      // 0 restaurants matched all dish filters -> diagnose exact bottleneck filters honestly
+      const rawMenus = await batchGetMenus(openCandidates, {}, invokeTool);
+      let totalDishes = 0;
+      let dietSafeDishes = 0;
+      let allergenSafeDishes = 0;
+      let priceMatchedDishes = 0;
+      let spiceMatchedDishes = 0;
+      for (const m of rawMenus) {
+        for (const d of m.dishes) {
+          totalDishes++;
+          if (dishQuery && !d.name.toLowerCase().includes(dishQuery.toLowerCase())) continue;
+          const dietOk =
+            !constraints.diet ||
+            (constraints.diet === "veg" && d.veg_type === "veg") ||
+            (constraints.diet === "jain" && d.veg_type === "veg" && d.jain_friendly) ||
+            (constraints.diet === "eggetarian" && d.veg_type !== "nonveg") ||
+            constraints.diet === "non-veg";
+          if (!dietOk) continue;
+          dietSafeDishes++;
+
+          const excludedSet = new Set(constraints.allergens.map((a) => a.toLowerCase()));
+          const allergenOk = !d.allergens.some((a) => excludedSet.has(a.toLowerCase()));
+          if (!allergenOk) continue;
+          allergenSafeDishes++;
+
+          const priceOk = constraints.budget === null || d.price <= constraints.budget;
+          if (priceOk) priceMatchedDishes++;
+          const spiceOk =
+            (constraints.minSpice === undefined || d.spice_level >= constraints.minSpice) &&
+            (constraints.maxSpice === undefined || d.spice_level <= constraints.maxSpice);
+          if (priceOk && spiceOk) spiceMatchedDishes++;
+        }
+      }
+
+      const blockers: string[] = [];
+      if (openCandidates.length === 0) blockers.push("no open restaurants in that city/cuisine");
+      else if (dietSafeDishes === 0) blockers.push(`diet (${constraints.diet ?? "any"})${dishQuery ? ` + "${dishQuery}"` : ""}`);
+      else if (allergenSafeDishes === 0) blockers.push(`allergen exclusion (${constraints.allergens.join(", ")})`);
+      else if (priceMatchedDishes === 0) blockers.push(`max price ≤₹${constraints.budget}`);
+      else if (spiceMatchedDishes === 0) blockers.push(`spice preference (${constraints.spice})`);
+
+      return finish(
+        t(lang, {
+          en: `Checked all ${openCandidates.length} open restaurant(s) in ${city} (${totalDishes} menu items), and 0 dishes matched all active filters (${formatActiveFiltersSummary(constraints)}).\nFilter breakdown: ${dietSafeDishes} pass diet${dishQuery ? `+dish` : ""} → ${allergenSafeDishes} pass allergen exclusion → ${priceMatchedDishes} under budget → ${spiceMatchedDishes} pass spice.\nPrevented by: ${blockers.join(", ") || "combined constraints"}. Try relaxing one constraint (for example increasing budget or changing spice/city).`,
+          hinglish: `${city} ke sabhi ${openCandidates.length} open restaurants check kiye, par sabhi filters (${formatActiveFiltersSummary(constraints)}) ek saath match karne wali koi dish nahi mili. Blocked by: ${blockers.join(", ") || "combined filters"}.`,
+          hi: `${city} के सभी ${openCandidates.length} खुले रेस्टोरेंट जाँचे गए, लेकिन सक्रिय शर्तों (${formatActiveFiltersSummary(constraints)}) के अनुसार कोई डिश नहीं मिली।`,
+        }),
+      );
+    }
+
     const lines = restaurants
-      .slice(0, 5)
+      .slice(0, 8)
       .map(
         (r) =>
           `• ${r.name} (${r.id}) — ${r.cuisine} · ★${r.rating} · ${r.is_open ? "Open" : "CLOSED"}`,
       )
       .join("\n");
 
-    const budget = parseHinglishBudget(trimmed);
-    const spice = extractSpicePreference(trimmed);
-    let menuExtra = "";
-    if (restaurants[0].is_open && (budget !== null || spice !== null || signals.diet || signals.allergens.length > 0)) {
-      const effectiveDiet = signals.diet ?? normalizeDiet(profile?.diet_preference) ?? undefined;
-      const effectiveAllergens = Array.from(
-        new Set([...(profile?.allergens ?? []), ...signals.allergens]),
-      );
-      const menuArgs: Record<string, unknown> = {
-        restaurantId: restaurants[0].id,
-        diet: effectiveDiet,
-        allergens: effectiveAllergens,
-        safeOnly: true,
-      };
-      if (budget !== null) menuArgs.maxPrice = budget;
-      if (spice === "spicy") menuArgs.minSpice = 3;
-      if (spice === "mild") menuArgs.maxSpice = 2;
-      const menuRes = await invokeTool("get_menu", menuArgs, "mcp_streamable_http");
-      const safeDishes = ((menuRes.data as { dishes?: Dish[] } | null)?.dishes ?? []).slice(0, 3);
-      if (safeDishes.length > 0) {
-        menuExtra = `\n\nSafe dishes at ${restaurants[0].name} (${restaurants[0].id}):\n${safeDishes
-          .map(
-            (d) =>
-              `• ${d.name} (${d.id}) — ₹${d.price} · ${formatDietLabel(d)} · spice ${d.spice_level}/5`,
-          )
-          .join("\n")}`;
-      }
-    }
-
     return finish(
       t(lang, {
-        en: `Found ${payload.total_matches || restaurants.length} restaurant(s) in ${city}:\n${lines}${menuExtra}\nSay "show menu of ${restaurants[0].id}" or "add DXXXX" to continue.`,
-        hinglish: `${city} mein ${payload.total_matches || restaurants.length} restaurant(s) mile:\n${lines}${menuExtra}\nMenu dekhne ke liye bolein "${restaurants[0].id} ka menu dikhao".`,
-        hi: `${city} में ${payload.total_matches || restaurants.length} रेस्टोरेंट मिले:\n${lines}${menuExtra}\nमेन्यू देखने के लिए "${restaurants[0].id} मेन्यू" लिखें।`,
+        en: `Found ${payload.total_matches || restaurants.length} restaurant(s) in ${city}:\n${lines}\nSay "show menu of ${restaurants[0].id}" or "add DXXXX" to continue.`,
+        hinglish: `${city} mein ${payload.total_matches || restaurants.length} restaurant(s) mile:\n${lines}\nMenu dekhne ke liye bolein "${restaurants[0].id} ka menu dikhao".`,
+        hi: `${city} में ${payload.total_matches || restaurants.length} रेस्टोरेंट मिले:\n${lines}\nमेन्यू देखने के लिए "${restaurants[0].id} मेन्यू" लिखें।`,
+      }),
+    );
+  }
+
+  // --- 14b. Constraint-Only Update Follow-ups ("Switch to non-veg", "Remove peanut filter", "Budget ₹400") ---
+  if (constraints.constraintChanged) {
+    const warnings: string[] = [];
+    if (constraints.dietWeakeningBlocked) {
+      warnings.push(
+        `Note: your account profile locks diet preference to "${normalizeDiet(profile?.diet_preference)}", so that safety rule stayed active and cannot be weakened in chat.`,
+      );
+    }
+    if (constraints.allergenWeakeningBlocked.length > 0) {
+      warnings.push(
+        `Note: account allergen exclusion(s) (${constraints.allergenWeakeningBlocked.join(", ")}) are locked in your profile and remain active.`,
+      );
+    }
+    const warningNote = warnings.length > 0 ? `\n${warnings.join(" ")}` : "";
+    return finish(
+      t(lang, {
+        en: `Updated active filters: ${formatActiveFiltersSummary(constraints)}.${warningNote}\nAsk me to find restaurants, browse a menu, or order a dish using these filters.`,
+        hinglish: `Active filters update ho gaye: ${formatActiveFiltersSummary(constraints)}.${warningNote}\nAb aap restaurant search ya dish order kar sakte hain.`,
+        hi: `सक्रिय शर्तें अपडेट हो गई हैं: ${formatActiveFiltersSummary(constraints)}।${warningNote}\nअब आप रेस्टोरेंट खोज सकते हैं या डिश ऑर्डर कर सकते हैं।`,
       }),
     );
   }

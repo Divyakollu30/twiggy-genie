@@ -8,7 +8,11 @@ export interface HinglishParsedSignals {
   quantity: number | null;
   maxTotalRupees: number | null;
   diet: "veg" | "jain" | "eggetarian" | "non-veg" | null;
+  explicitDiet: "veg" | "jain" | "eggetarian" | "non-veg" | "any" | null;
   allergens: string[];
+  removedAllergens: string[];
+  clearAllAllergens: boolean;
+  clearBudget: boolean;
   action:
     | "search"
     | "add"
@@ -113,7 +117,7 @@ export function parseHinglishBudget(text: string): number | null {
   const lower = text.toLowerCase().replace(/,/g, "");
   const patterns = [
     /(?:₹|rs\.?|inr)?\s*(\d{2,5})\s*(?:rupees?|rupaye?|rs\.?|₹)?\s*(?:ke\s+(?:andar|niche|neeche|bhitar|below)|tak|under)/i,
-    /(?:under|below|max|budget|upto|up\s+to|within|less\s+than)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})/i,
+    /(?:under|below|max|budget(?:\s+to|\s+of)?|upto|up\s+to|within|less\s+than)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})/i,
     /(\d{2,5})\s*(?:rupees?|rupaye?|rs\.?|₹)\s*(?:se\s+kam|tak)/i,
     /(\d{2,5})\s*के\s*(?:अंदर|नीचे|तक)/,
   ];
@@ -131,40 +135,82 @@ export function parseHinglishIntent(text: string): HinglishParsedSignals {
   const lower = text.toLowerCase();
   const language = detectLanguage(text);
 
-  // Diet
-  let diet: HinglishParsedSignals["diet"] = null;
-  if (/\bjain\b|\bbina\s+pya+z\b|\bbina\s+lahsun\b|जैन/.test(lower)) {
-    diet = "jain";
-  } else if (/\bnon[- ]?veg\b|\bmurg\b|\bchicken\b|\bmutton\b|\bfish\b|\bprawn\b/.test(lower)) {
-    diet = "non-veg";
-  } else if (/\beggetarian\b|\banda\b|\begg\b/.test(lower)) {
-    diet = "eggetarian";
-  } else if (/\bveg\b|\bvegetarian\b|\bshakahari\b|शाकाहारी|वेज/.test(lower)) {
-    diet = "veg";
+  // Explicit dietary preference (never inferred solely from dish names like "butter chicken" or "egg fried rice")
+  let explicitDiet: HinglishParsedSignals["explicitDiet"] = null;
+  if (
+    /\b(?:any\s+diet|no\s+diet(?:\s+(?:filter|restriction|limit))?|clear\s+diet|eat\s+anything|anything\s+is\s+fine)\b/.test(
+      lower,
+    )
+  ) {
+    explicitDiet = "any";
+  } else if (/\bjain\b|\bbina\s+pya+z\b|\bbina\s+lahsun\b|जैन/.test(lower)) {
+    explicitDiet = "jain";
+  } else if (/\bnon[- ]?veg(?:etarian)?\b|नॉन[- ]?वेज/.test(lower)) {
+    explicitDiet = "non-veg";
+  } else if (/\beggetarian\b|एगेटेरियन/.test(lower)) {
+    explicitDiet = "eggetarian";
+  } else if (/\bveg(?:etarian)?\b|\bshakahari\b|शाकाहारी|वेज/.test(lower)) {
+    explicitDiet = "veg";
   }
 
-  // Allergens
+  // Combined diet (explicitDiet takes priority; ingredient clues kept for single-turn detection)
+  let diet: HinglishParsedSignals["diet"] =
+    explicitDiet && explicitDiet !== "any" ? explicitDiet : null;
+  if (!diet && explicitDiet !== "any") {
+    if (/\bmurg\b|\bchicken\b|\bmutton\b|\bfish\b|\bprawn\b/.test(lower)) {
+      diet = "non-veg";
+    } else if (/\banda\b|\begg\b/.test(lower)) {
+      diet = "eggetarian";
+    }
+  }
+
+  // Allergens (additions and explicit conversation-level removals)
   const allergens = new Set<string>();
-  if (/(?:no|without|bina|allergic\s+to)\s+peanuts?|moongfali\s+nahi|peanut[- ]free/.test(lower))
+  if (/(?:no|without|bina|allergic\s+to|avoid|exclude)\s+peanuts?|moongfali\s+nahi|peanut[- ]free|(?:बिना|नहीं)\s*मूंगफली|मूंगफली\s*(?:नहीं|रहित|बिना)/i.test(lower))
     allergens.add("peanut");
-  if (/(?:no|without|bina|allergic\s+to)\s+dairy|doodh\s+nahi|milk[- ]free|dairy[- ]free/.test(lower))
+  if (/(?:no|without|bina|allergic\s+to|avoid|exclude)\s+dairy|doodh\s+nahi|milk[- ]free|dairy[- ]free|(?:बिना|नहीं)\s*(?:दूध|डेयरी)|(?:दूध|डेयरी)\s*(?:नहीं|रहित)/i.test(lower))
     allergens.add("dairy");
-  if (/(?:no|without|bina|allergic\s+to)\s+gluten|gluten[- ]free/.test(lower))
+  if (/(?:no|without|bina|allergic\s+to|avoid|exclude)\s+gluten|gluten[- ]free|(?:बिना|नहीं)\s*ग्लूटेन|ग्लूटेन\s*रहित/i.test(lower))
     allergens.add("gluten");
-  if (/(?:no|without|bina|allergic\s+to)\s+soy|soy[- ]free/.test(lower))
+  if (/(?:no|without|bina|allergic\s+to|avoid|exclude)\s+soy(?:a)?|soy[- ]free|(?:बिना|नहीं)\s*सोया|सोया\s*रहित/i.test(lower))
     allergens.add("soy");
-  if (/(?:no|without|bina|allergic\s+to)\s+shellfish|jhinga\s+nahi/.test(lower))
+  if (/(?:no|without|bina|allergic\s+to|avoid|exclude)\s+shellfish|jhinga\s+nahi|shellfish[- ]free|(?:बिना|नहीं)\s*झींगा|झींगा\s*नहीं/i.test(lower))
     allergens.add("shellfish");
-  if (/(?:no|without|bina|allergic\s+to)\s+egg|anda\s+nahi|egg[- ]free/.test(lower))
+  if (/(?:no|without|bina|allergic\s+to|avoid|exclude)\s+eggs?|anda\s+nahi|egg[- ]free|(?:बिना|नहीं)\s*(?:अंडा|अंडे)|(?:अंडा|अंडे)\s*नहीं/i.test(lower))
     allergens.add("egg");
-  if (/tree\s*nut|badam\s+nahi|kaju\s+nahi/.test(lower))
+  if (/(?:(?:no|without|bina|allergic\s+to|avoid|exclude)\s+)?tree\s*nuts?|badam\s+nahi|kaju\s+nahi|tree[- ]?nut[- ]free|(?:बिना|नहीं)\s*(?:काजू|बादाम)|(?:काजू|बादाम)\s*नहीं/i.test(lower))
     allergens.add("tree_nut");
+
+  const clearAllAllergens = /\b(?:clear|remove|reset|no)\s+(?:all\s+)?allergen(?:\s+filters?|\s+restrictions?)?\b|\bno\s+allergies\b/.test(
+    lower,
+  );
+  const removedAllergens = new Set<string>();
+  const removalMatchRe =
+    /(?:(?:remove|clear|drop|allow|include)\s+(?:the\s+)?(peanuts?|dairy|gluten|soy(?:a)?|shellfish|eggs?|tree\s*nuts?)(?:\s+(?:filter|restriction|allergy))?|\b(peanuts?|dairy|gluten|soy(?:a)?|shellfish|eggs?|tree\s*nuts?)\s+(?:are|is)\s+(?:ok|okay|fine)\b|\bcan\s+eat\s+(peanuts?|dairy|gluten|soy(?:a)?|shellfish|eggs?|tree\s*nuts?))/gi;
+  let rm: RegExpExecArray | null;
+  while ((rm = removalMatchRe.exec(lower)) !== null) {
+    const rawAlg = (rm[1] || rm[2] || rm[3] || "").toLowerCase();
+    if (rawAlg.startsWith("peanut")) removedAllergens.add("peanut");
+    else if (rawAlg === "dairy") removedAllergens.add("dairy");
+    else if (rawAlg === "gluten") removedAllergens.add("gluten");
+    else if (rawAlg.startsWith("soy")) removedAllergens.add("soy");
+    else if (rawAlg === "shellfish") removedAllergens.add("shellfish");
+    else if (rawAlg.startsWith("egg")) removedAllergens.add("egg");
+    else if (rawAlg.includes("tree")) removedAllergens.add("tree_nut");
+  }
+
+  const clearBudget = /\b(?:no\s+budget(?:\s+limit)?|any\s+price|clear\s+budget|remove\s+budget(?:\s+limit)?|unlimited\s+budget)\b/.test(
+    lower,
+  );
 
   // Action verb
   let action: HinglishParsedSignals["action"] = null;
   if (/\b(?:my usual|mera usual|wahi purana|same as last|usual order|repeat.*order)\b|मेरा\s+यूज़ुअल/i.test(lower)) {
     action = "usual";
-  } else if (/\b(?:remove|hata\s*do|hatado|nikal\s*do|nikaldo|delete)\b|हटा|निकाल/.test(lower)) {
+  } else if (
+    /\b(?:remove|hata\s*do|hatado|nikal\s*do|nikaldo|delete)\b|हटा|निकाल/.test(lower) &&
+    !/\b(?:filter|restriction|allergy|allergen|budget|limit|peanut|dairy|gluten|soy|shellfish|egg|tree\s*nut)\b/.test(lower)
+  ) {
     action = "remove";
   } else if (/\b(?:cancel\s+karo|cancel\s+kar\s*do|cancel\s+order|radd\s+karo)\b|ऑर्डर\s+कैंसल|रद्द\s+करो/.test(lower)) {
     action = "cancel";
@@ -187,7 +233,7 @@ export function parseHinglishIntent(text: string): HinglishParsedSignals {
     action = "search";
   }
 
-  // Common dishes (dynamic catalog matching happens server-side against SQLite)
+  // Common dishes (dynamic catalog matching happens server-side against DB)
   let requestedDish: string | null = null;
   if (/lemon\s+rice|लेमन\s+राइस/.test(lower)) requestedDish = "lemon rice";
   else if (/jeera\s+rice|जीरा\s+राइस/.test(lower)) requestedDish = "jeera rice";
@@ -195,8 +241,13 @@ export function parseHinglishIntent(text: string): HinglishParsedSignals {
   else if (/egg\s+fried\s+rice|एग\s+फ्राइड\s+राइस/.test(lower)) requestedDish = "egg fried rice";
   else if (/schezwan\s+fried\s+rice/.test(lower)) requestedDish = "schezwan fried rice";
   else if (/fried\s+rice|फ्राइड\s+राइस/.test(lower)) requestedDish = "fried rice";
+  else if (/hyderabadi\s+chicken\s+biryani|हैदराबादी\s+चिकन\s+बिरयानी/.test(lower)) requestedDish = "hyderabadi chicken biryani";
   else if (/chicken\s+biryani|चिकन\s+बिरयानी/.test(lower)) requestedDish = "chicken biryani";
   else if (/paneer\s+biryan|पनीर\s+बिरयानी/.test(lower)) requestedDish = "paneer biryani";
+  else if (/veg\s+dum\s+biryani|वेज\s+दम\s+बिरयानी/.test(lower)) requestedDish = "veg dum biryani";
+  else if (/mutton\s+biryani|मटन\s+बिरयानी/.test(lower)) requestedDish = "mutton biryani";
+  else if (/egg\s+biryani|एग\s+बिरयानी/.test(lower)) requestedDish = "egg biryani";
+  else if (/\bbiryani\b|बिरयानी/.test(lower)) requestedDish = "biryani";
   else if (/prawn\s+curry|प्रॉन\s+करी/.test(lower)) requestedDish = "prawn curry";
   else if (/masala\s+dosa|मसाला\s+डोसा/.test(lower)) requestedDish = "masala dosa";
   else if (/dosa|डोसा/.test(lower)) requestedDish = "dosa";
@@ -220,7 +271,11 @@ export function parseHinglishIntent(text: string): HinglishParsedSignals {
     quantity: parseHinglishQuantity(text),
     maxTotalRupees: parseHinglishBudget(text),
     diet,
+    explicitDiet,
     allergens: Array.from(allergens),
+    removedAllergens: Array.from(removedAllergens),
+    clearAllAllergens,
+    clearBudget,
     action,
     requestedDish,
     requestedCuisine,

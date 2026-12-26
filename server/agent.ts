@@ -16,6 +16,7 @@ import {
 } from "./memory.ts";
 import { getContextualRecommendations } from "./recommendations.ts";
 import { parseHinglishIntent } from "../src/shared/hinglish.ts";
+import { mergeSafetyConstraints } from "../src/shared/ordering.ts";
 import {
   type LlmRoundMessage,
   type LlmRoundResult,
@@ -121,6 +122,8 @@ const MCP_FUNCTION_DECLARATIONS = [
       properties: {
         dishId: { type: "string", description: "Dish ID like D0001." },
         quantity: { type: "integer", description: "Quantity (1-50, default 1)." },
+        diet: { type: "string", description: "Active conversation dietary filter." },
+        excludeAllergens: { type: "array", items: { type: "string" }, description: "Active conversation allergens to exclude." },
       },
       required: ["dishId"],
     },
@@ -129,7 +132,13 @@ const MCP_FUNCTION_DECLARATIONS = [
     type: "function" as const,
     name: "view_cart",
     description: "View the user's persistent cart, subtotal, distance-based ETA, and warnings.",
-    parameters: { type: "object", properties: {} },
+    parameters: {
+      type: "object",
+      properties: {
+        diet: { type: "string", description: "Active conversation dietary filter." },
+        excludeAllergens: { type: "array", items: { type: "string" }, description: "Active conversation allergens to exclude." },
+      },
+    },
   },
   {
     type: "function" as const,
@@ -149,6 +158,8 @@ const MCP_FUNCTION_DECLARATIONS = [
           type: "number",
           description: "Hard cap on total payable amount (subtotal + delivery fee + 5% taxes).",
         },
+        diet: { type: "string", description: "Active conversation dietary filter." },
+        excludeAllergens: { type: "array", items: { type: "string" }, description: "Active conversation allergens to exclude." },
       },
     },
   },
@@ -170,6 +181,8 @@ const MCP_FUNCTION_DECLARATIONS = [
           type: "number",
           description: "Optional hard cap on total payable amount (subtotal + delivery fee + 5% taxes).",
         },
+        diet: { type: "string", description: "Active conversation dietary filter." },
+        excludeAllergens: { type: "array", items: { type: "string" }, description: "Active conversation allergens to exclude." },
       },
       required: ["confirmationId", "explicitConfirm"],
     },
@@ -231,12 +244,16 @@ const MCP_FUNCTION_DECLARATIONS = [
     type: "function" as const,
     name: "get_recommendations",
     description:
-      "Get contextual, dietary-safe dish and restaurant recommendations using local time (Asia/Kolkata), live weather (when available), city, diet, allergens, and optional budget cap.",
+      "Get contextual, dietary-safe dish and restaurant recommendations using local time (Asia/Kolkata), live weather (when available), city, diet, allergens, spice level, and optional budget cap.",
     parameters: {
       type: "object",
       properties: {
         city: { type: "string", description: "Optional city (defaults to user's preferred city)." },
         budgetRupees: { type: "number", description: "Optional max budget in rupees." },
+        diet: { type: "string", description: "Optional diet filter (veg, jain, eggetarian, non-veg)." },
+        allergens: { type: "array", items: { type: "string" }, description: "Allergens to exclude." },
+        minSpice: { type: "integer", description: "Minimum spice level 1-5." },
+        maxSpice: { type: "integer", description: "Maximum spice level 1-5." },
         limit: { type: "integer", description: "Max number of recommendations (1-12, default 6)." },
       },
     },
@@ -307,11 +324,33 @@ export async function executeExtendedBackendTool(
       const limit = Number.isFinite(limitRaw)
         ? Math.min(12, Math.max(1, Math.round(limitRaw)))
         : 6;
+      const argAllergens = Array.isArray(args.allergens)
+        ? args.allergens.filter((a): a is string => typeof a === "string")
+        : Array.isArray(args.excludeAllergens)
+          ? args.excludeAllergens.filter((a): a is string => typeof a === "string")
+          : [];
+      const mergedSafety = mergeSafetyConstraints(
+        { diet: profile?.diet_preference ?? null, allergens: profile?.allergens ?? [] },
+        {
+          diet: typeof args.diet === "string" ? args.diet : null,
+          allergens: argAllergens,
+        },
+      );
+      const minSpice =
+        typeof args.minSpice === "number" && Number.isFinite(args.minSpice)
+          ? args.minSpice
+          : undefined;
+      const maxSpice =
+        typeof args.maxSpice === "number" && Number.isFinite(args.maxSpice)
+          ? args.maxSpice
+          : undefined;
       const data = await getContextualRecommendations({
         city,
-        diet: profile?.diet_preference ?? null,
-        allergens: profile?.allergens ?? [],
+        diet: mergedSafety.diet ?? null,
+        allergens: mergedSafety.allergens ?? [],
         budgetRupees: Number.isFinite(budgetRupees as number) ? (budgetRupees as number) : null,
+        minSpice,
+        maxSpice,
         limit,
       });
       return { data, isError: false, durationMs: Date.now() - start };

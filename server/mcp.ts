@@ -16,6 +16,7 @@ import {
 } from "./commerce.ts";
 import { getUserProfile, resolveBearerToken } from "./auth.ts";
 import { MCP_PORT_REF } from "./env.ts";
+import { mergeSafetyConstraints } from "../src/shared/ordering.ts";
 
 export const MCP_TOOL_NAMES = [
   "search_restaurants",
@@ -91,25 +92,30 @@ export async function createTwiggyMcpServer(
   // 2. get_menu
   server.tool(
     "get_menu",
-    "Fetch the menu for a restaurant using its dataset ID (e.g. R001). Annotates dishes with dietary and allergen checks against the authenticated user's profile.",
+    "Fetch the menu for a restaurant using its dataset ID (e.g. R001). Annotates dishes with dietary and allergen checks against the authenticated user's profile and active session filters.",
     {
       restaurantId: z.string().min(1).describe("Restaurant ID such as R001."),
       dishQuery: z.string().optional().describe("Optional dish name substring filter."),
       maxPrice: z.number().min(0).optional().describe("Optional maximum dish price in rupees."),
       minSpice: z.number().int().min(1).max(5).optional().describe("Optional minimum spice level (1-5)."),
       maxSpice: z.number().int().min(1).max(5).optional().describe("Optional maximum spice level (1-5)."),
-      diet: z.string().optional().describe("Optional diet override (veg, jain, eggetarian, non-veg)."),
+      diet: z.string().optional().describe("Optional diet filter (veg, jain, eggetarian, non-veg)."),
       excludeAllergens: z.array(z.string()).optional().describe("Additional allergens to exclude."),
+      allergens: z.array(z.string()).optional().describe("Alias for excludeAllergens."),
       safeOnly: z.boolean().optional().describe("When true, returns only dishes safe for the active dietary/allergen filters."),
     },
     async (args) => {
       try {
-        const mergedAllergens = Array.from(
-          new Set([...(prefs.allergens ?? []), ...(args.excludeAllergens ?? [])]),
-        );
+        const merged = mergeSafetyConstraints(prefs, {
+          diet: args.diet ?? null,
+          allergens: [
+            ...(args.excludeAllergens ?? []),
+            ...(args.allergens ?? []),
+          ],
+        });
         const result = await getMenu(args.restaurantId, {
-          diet: args.diet ?? prefs.diet,
-          allergens: mergedAllergens,
+          diet: merged.diet,
+          allergens: merged.allergens,
           dishQuery: args.dishQuery,
           maxPrice: args.maxPrice,
           minSpice: args.minSpice,
@@ -133,6 +139,8 @@ export async function createTwiggyMcpServer(
     {
       dishId: z.string().min(1).describe("Dish ID such as D0001."),
       quantity: z.number().int().min(1).max(50).optional().describe("Quantity to add (default 1)."),
+      diet: z.string().optional().describe("Active conversation dietary restriction to enforce."),
+      excludeAllergens: z.array(z.string()).optional().describe("Active conversation allergens to exclude."),
     },
     async (args) => {
       try {
@@ -140,6 +148,8 @@ export async function createTwiggyMcpServer(
           await addToCart(userId, {
             dishId: args.dishId,
             quantity: args.quantity,
+            diet: args.diet,
+            allergens: args.excludeAllergens,
           }),
         );
       } catch (err) {
@@ -152,10 +162,18 @@ export async function createTwiggyMcpServer(
   server.tool(
     "view_cart",
     "View the authenticated user's persistent cart, including itemized prices, distance-based ETA breakdown, dietary warnings, and delivery address.",
-    {},
-    async () => {
+    {
+      diet: z.string().optional().describe("Active conversation dietary restriction to check."),
+      excludeAllergens: z.array(z.string()).optional().describe("Active conversation allergens to check."),
+    },
+    async (args) => {
       try {
-        return toText(await viewCart(userId));
+        return toText(
+          await viewCart(userId, {
+            diet: args?.diet,
+            allergens: args?.excludeAllergens,
+          }),
+        );
       } catch (err) {
         return toErr(err);
       }
@@ -171,10 +189,21 @@ export async function createTwiggyMcpServer(
       deliveryLat: z.number().min(-90).max(90).optional().describe("Optional delivery latitude."),
       deliveryLng: z.number().min(-180).max(180).optional().describe("Optional delivery longitude."),
       maxTotalRupees: z.number().min(0).optional().describe("Optional hard cap on total payable amount (subtotal + delivery fee + 5% tax)."),
+      diet: z.string().optional().describe("Active conversation dietary restriction to enforce."),
+      excludeAllergens: z.array(z.string()).optional().describe("Active conversation allergens to exclude."),
     },
     async (args) => {
       try {
-        return toText(await previewOrder(userId, args));
+        return toText(
+          await previewOrder(userId, {
+            deliveryAddress: args.deliveryAddress,
+            deliveryLat: args.deliveryLat,
+            deliveryLng: args.deliveryLng,
+            maxTotalRupees: args.maxTotalRupees,
+            diet: args.diet,
+            allergens: args.excludeAllergens,
+          }),
+        );
       } catch (err) {
         return toErr(err);
       }
@@ -190,10 +219,21 @@ export async function createTwiggyMcpServer(
       explicitConfirm: z.boolean().describe("Must be true only after the user explicitly confirms the order preview."),
       renewedBudgetConfirm: z.boolean().optional().describe("Must be true if total exceeds ₹2,000 and the user re-confirmed."),
       maxTotalRupees: z.number().min(0).optional().describe("Optional hard cap on total payable amount (subtotal + delivery fee + 5% tax)."),
+      diet: z.string().optional().describe("Active conversation dietary restriction to enforce."),
+      excludeAllergens: z.array(z.string()).optional().describe("Active conversation allergens to exclude."),
     },
     async (args) => {
       try {
-        return toText(await placeOrder(userId, args));
+        return toText(
+          await placeOrder(userId, {
+            confirmationId: args.confirmationId,
+            explicitConfirm: args.explicitConfirm,
+            renewedBudgetConfirm: args.renewedBudgetConfirm,
+            maxTotalRupees: args.maxTotalRupees,
+            diet: args.diet,
+            allergens: args.excludeAllergens,
+          }),
+        );
       } catch (err) {
         return toErr(err);
       }

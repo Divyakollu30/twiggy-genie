@@ -29,6 +29,7 @@ import {
   getNextOrderStatus,
   getOrderProgressStep,
   isOrderCancellable,
+  mergeSafetyConstraints,
   normalizeOrderStatus,
   requiresRenewedConfirmation,
 } from "../src/shared/ordering.ts";
@@ -503,6 +504,8 @@ export async function addToCart(
   input: {
     dishId: string;
     quantity?: number;
+    diet?: string | null;
+    allergens?: string[];
   },
 ): Promise<{ cart: CartState; added_dish: string; warnings: string[] }> {
   const qty = input.quantity ?? 1;
@@ -564,10 +567,11 @@ export async function addToCart(
   }
 
   const user = await getUserProfile(userId);
-  const dish = mapDish(dishRow, {
-    diet: user?.diet_preference,
-    allergens: user?.allergens ?? [],
-  });
+  const effectiveSafety = mergeSafetyConstraints(
+    { diet: user?.diet_preference, allergens: user?.allergens ?? [] },
+    { diet: input.diet, allergens: input.allergens },
+  );
+  const dish = mapDish(dishRow, effectiveSafety);
   const issues = dish.dietary_issues ?? [];
   if (issues.length > 0) {
     throw new Error(
@@ -651,7 +655,7 @@ export async function addToCart(
   }
 
   return {
-    cart: await viewCart(userId),
+    cart: await viewCart(userId, { diet: input.diet, allergens: input.allergens }),
     added_dish: `${dish.name} (${dish.id}) x${qty}`,
     warnings: [],
   };
@@ -661,6 +665,7 @@ export async function updateCartItemQuantity(
   userId: string,
   dishId: string,
   quantity: number,
+  sessionPrefs?: { diet?: string | null; allergens?: string[] },
 ): Promise<CartState> {
   if (!Number.isInteger(quantity) || quantity < 0 || quantity > 50) {
     throw new Error("Quantity must be between 0 and 50.");
@@ -742,6 +747,10 @@ export async function updateCartItemQuantity(
   }
 
   const user = await getUserProfile(userId);
+  const effectiveSafety = mergeSafetyConstraints(
+    { diet: user?.diet_preference, allergens: user?.allergens ?? [] },
+    sessionPrefs,
+  );
   const issues = getDietaryIssues(
     {
       id: dishRow.id,
@@ -750,7 +759,7 @@ export async function updateCartItemQuantity(
       jain_friendly: dishRow.jain_friendly === 1,
       allergens: JSON.parse(dishRow.allergens_json || "[]") as string[],
     },
-    { diet: user?.diet_preference, allergens: user?.allergens ?? [] },
+    effectiveSafety,
   );
   if (issues.length > 0) {
     throw new Error(
@@ -873,8 +882,15 @@ export async function clearCart(userId: string): Promise<CartState> {
   return viewCart(userId);
 }
 
-export async function viewCart(userId: string): Promise<CartState> {
+export async function viewCart(
+  userId: string,
+  sessionPrefs?: { diet?: string | null; allergens?: string[] },
+): Promise<CartState> {
   const user = await getUserProfile(userId);
+  const effectiveSafety = mergeSafetyConstraints(
+    { diet: user?.diet_preference, allergens: user?.allergens ?? [] },
+    sessionPrefs,
+  );
   const location = await getEffectiveDeliveryLocation(userId);
 
   let rows: Array<{
@@ -959,10 +975,7 @@ export async function viewCart(userId: string): Promise<CartState> {
         jain_friendly: r.jain_friendly === 1,
         allergens,
       },
-      {
-        diet: user?.diet_preference,
-        allergens: user?.allergens ?? [],
-      },
+      effectiveSafety,
     );
     for (const issue of issues) {
       dietaryWarnings.push(`${r.dish_name}: ${issue}`);
@@ -1049,6 +1062,8 @@ export async function previewOrder(
     deliveryLat?: number;
     deliveryLng?: number;
     maxTotalRupees?: number;
+    diet?: string | null;
+    allergens?: string[];
   },
 ): Promise<OrderPreview> {
   if (override?.deliveryAddress?.trim()) {
@@ -1058,7 +1073,10 @@ export async function previewOrder(
       lng: override.deliveryLng,
     });
   }
-  const cart = await viewCart(userId);
+  const cart = await viewCart(userId, {
+    diet: override?.diet,
+    allergens: override?.allergens,
+  });
   if (cart.items.length === 0) {
     throw new Error(
       "Your cart is empty. Add at least one dish before previewing an order.",
@@ -1194,6 +1212,8 @@ export async function placeOrder(
     explicitConfirm: boolean;
     renewedBudgetConfirm?: boolean;
     maxTotalRupees?: number;
+    diet?: string | null;
+    allergens?: string[];
   },
 ): Promise<OrderRecord> {
   if (!input.explicitConfirm) {
@@ -1363,6 +1383,10 @@ export async function placeOrder(
 
   assertRestaurantsOpen(restaurantIds.map((rid) => openMap.get(rid) === 1));
 
+  const effectivePlacementSafety = mergeSafetyConstraints(
+    { diet: user?.diet_preference, allergens: user?.allergens ?? [] },
+    { diet: input.diet, allergens: input.allergens },
+  );
   const placementViolations: string[] = [];
   for (const item of previewItems) {
     const liveDish = liveDishMap.get(item.dish_id);
@@ -1378,7 +1402,7 @@ export async function placeOrder(
         jain_friendly: liveDish.jain_friendly === 1,
         allergens: JSON.parse(liveDish.allergens_json || "[]") as string[],
       },
-      { diet: user?.diet_preference, allergens: user?.allergens ?? [] },
+      effectivePlacementSafety,
     );
     if (issues.length > 0) {
       placementViolations.push(

@@ -153,6 +153,46 @@ export function isDishAllowed(
   return getDietaryIssues(dish, preferences).length === 0;
 }
 
+function dietStrictnessRank(diet: string | null): number {
+  if (diet === "jain") return 4;
+  if (diet === "veg") return 3;
+  if (diet === "eggetarian") return 2;
+  if (diet === "non-veg") return 1;
+  return 0;
+}
+
+/**
+ * Merges persistent account safety preferences with active conversation/session
+ * constraints. Account dietary/allergen safety can be tightened in session, never weakened.
+ */
+export function mergeSafetyConstraints(
+  profilePrefs: AllergenPreferences,
+  sessionPrefs?: AllergenPreferences | null,
+): AllergenPreferences {
+  const mergedAllergens = new Set<string>();
+  for (const a of profilePrefs.allergens ?? []) {
+    if (typeof a === "string" && a.trim()) mergedAllergens.add(a.trim().toLowerCase());
+  }
+  for (const a of sessionPrefs?.allergens ?? []) {
+    if (typeof a === "string" && a.trim()) mergedAllergens.add(a.trim().toLowerCase());
+  }
+
+  const profileDiet = normalizeDiet(profilePrefs.diet);
+  const sessionDiet = normalizeDiet(sessionPrefs?.diet);
+  let effectiveDiet: string | null = profileDiet;
+  if (
+    sessionDiet &&
+    dietStrictnessRank(sessionDiet) > dietStrictnessRank(profileDiet)
+  ) {
+    effectiveDiet = sessionDiet;
+  }
+
+  return {
+    diet: effectiveDiet,
+    allergens: Array.from(mergedAllergens),
+  };
+}
+
 export function normalizeOrderStatus(raw: string): import("./types.ts").OrderStatus {
   const upper = raw.trim().toUpperCase();
   if (upper === "CONFIRMED" || upper === "PLACED") return "PLACED";
