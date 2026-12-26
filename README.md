@@ -6,8 +6,8 @@
 
 ## Live Demo & Public GitHub Links
 
-- **Live Demo (Render Docker Web Service)**: *Pending deployment — paste your Render service URL here once deployed (see `DEPLOYMENT.md`).*
-- **Public GitHub Repository**: *Pending repository push — paste your public GitHub repository URL here once pushed.*
+- **Live Demo (Render Docker Web Service)**: https://twiggy-genie-xcxh.onrender.com
+- **Public GitHub Repository**: https://github.com/Divyakollu30/twiggy-genie
 - **Architecture Deep Dive**: See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for system diagrams, data model, API/MCP request flows, security controls, trade-offs, and deployment topology.
 
 ---
