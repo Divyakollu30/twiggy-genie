@@ -3,6 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { count, sql } from "drizzle-orm";
 import { getPgDb, isPostgresConfigured } from "../src/db/index.ts";
+import { ensurePgSchema, resetPgSchemaStateForTests } from "../src/db/init.ts";
 import { dishes, restaurants } from "../src/db/schema.ts";
 import { getDatabasePath, getDatasetDir } from "./env.ts";
 import { sanitizeUntrustedDescription } from "../src/shared/ordering.ts";
@@ -477,6 +478,7 @@ export async function ensurePgCatalogSeeded(): Promise<void> {
   if (!pgCatalogSeededPromise) {
     pgCatalogSeededPromise = (async () => {
       try {
+        await ensurePgSchema();
         const pg = getPgDb();
         const restCountRes = await pg.select({ c: count() }).from(restaurants);
         const dishCountRes = await pg.select({ c: count() }).from(dishes);
@@ -565,8 +567,18 @@ export function getDb(customPath?: string): DatabaseSync {
   return db;
 }
 
+export async function initializeDatabase(): Promise<void> {
+  if (isPostgresActive()) {
+    await ensurePgSchema();
+    await ensurePgCatalogSeeded();
+    return;
+  }
+  getDb();
+}
+
 export function resetDbForTests(customPath = ":memory:"): DatabaseSync {
   pgCatalogSeededPromise = null;
+  resetPgSchemaStateForTests();
   if (dbInstance) {
     try {
       dbInstance.close();
