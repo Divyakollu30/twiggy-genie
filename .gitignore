@@ -1,0 +1,56 @@
+# Dependencies
+node_modules/
+
+# Build & test outputs
+build/
+dist/
+coverage/
+server.js
+
+# Environment & secrets (NEVER commit real secrets)
+.env
+.env.*
+!.env.example
+credentials*.json
+service-account*.json
+*.pem
+*.key
+
+# Databases & SQLite temp artifacts
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+:memory:
+:memory:-wal
+:memory:-shm
+_memory_
+_memory_-wal
+_memory_-shm
+data/twiggy-genie.sqlite*
+data/backups/
+data/users/
+data/private/
+
+# Archives, logs & temporary files
+*.zip
+*.tar.gz
+*.tmp
+*.swp
+*.bak
+*.log
+logs/
+tokens/
+npm-debug.log*
+yarn-error.log*
+
+# OS / Editor / Platform artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+!.vscode/extensions.json
+.idea/
+.aistudio/
+.firebase/

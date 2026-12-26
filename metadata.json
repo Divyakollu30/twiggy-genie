@@ -1,0 +1,6 @@
+{
+  "name": "Twiggy Genie",
+  "description": "AI-powered food ordering workspace with 120 restaurants, 3,000 dishes, persistent carts and orders, distance-based ETA, Gemini tool calling, and a protected Streamable HTTP MCP server.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
